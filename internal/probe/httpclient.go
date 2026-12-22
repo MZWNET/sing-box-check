@@ -11,16 +11,40 @@ const (
 	browserUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 	iosChatGPTUserAgent = "ChatGPT/1.2025.105 (iOS 18.4; iPhone16,2; build 100)"
 	defaultBodyLimit    = 1 << 20 // 1 MiB
-	largeBodyLimit      = 2 << 20 // 2 MiB
 	drainLimit          = 4 << 10 // 4 KiB
 )
+
+type requestSemKey struct{}
+
+func withRequestSem(ctx context.Context, capacity int) context.Context {
+	if capacity <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, requestSemKey{}, make(chan struct{}, capacity))
+}
+
+func acquireRequestSem(ctx context.Context) (func(), error) {
+	sem, ok := ctx.Value(requestSemKey{}).(chan struct{})
+	if !ok || sem == nil {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 func newProbeClient(dial DialFunc, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
 		DialContext:           dial,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   4,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
@@ -46,6 +70,12 @@ func drainAndClose(body io.ReadCloser) {
 }
 
 func doGET(ctx context.Context, client *http.Client, rawURL string, headers map[string]string, maxBytes int64) (int, *http.Response, []byte, error) {
+	release, err := acquireRequestSem(ctx)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer release()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, nil, nil, err

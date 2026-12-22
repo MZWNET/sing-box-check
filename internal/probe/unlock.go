@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+const unlockBodyLimit = 512 << 10
 
 var (
 	geminiRegionREs = []*regexp.Regexp{
@@ -54,58 +57,49 @@ var (
 	}
 )
 
-func probeUnlock(ctx context.Context, client *http.Client, opts Options, ep endpoints, r *Result) {
-	if opts.HasPlatform("openai") {
-		r.OpenAI = probeOpenAI(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("claude") {
-		r.Claude = probeClaude(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("gemini") {
-		r.Gemini, r.GeminiRegion = probeGemini(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("copilot") {
-		r.Copilot = probeCopilot(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("youtube") {
-		r.YouTube, r.YouTubeRegion = probeYouTube(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("netflix") {
-		r.Netflix = probeNetflix(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("disney") {
-		r.Disney = probeDisney(ctx, client, opts.Timeout, ep)
-	}
-	if opts.HasPlatform("tiktok") {
-		r.TikTokRegion = probeTikTok(ctx, client, opts.Timeout, ep)
-	}
-}
-
 func probeOpenAI(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) string {
-	cookiesOK := false
-	if ep.openaiCookieURL != "" {
+	checkCookie := func() bool {
+		if ep.openaiCookieURL == "" {
+			return false
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		status, resp, body, err := doGET(reqCtx, client, ep.openaiCookieURL, nil, geoBodyLimit)
 		cancel()
-		if err == nil && status == http.StatusOK && !isCFChallenge(resp, body) && !containsAnyFold(string(body), "unsupported_country") {
-			cookiesOK = true
-		}
+		return err == nil && status == http.StatusOK && !isCFChallenge(resp, body) && !containsAnyFold(string(body), "unsupported_country")
 	}
-
-	clientOK := false
-	if ep.openaiClientURL != "" {
+	checkClient := func() bool {
+		if ep.openaiClientURL == "" {
+			return false
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		headers := map[string]string{"User-Agent": iosChatGPTUserAgent}
 		status, resp, body, err := doGET(reqCtx, client, ep.openaiClientURL, headers, geoBodyLimit)
 		cancel()
-		if err == nil && !isCFChallenge(resp, body) {
-			text := string(body)
-			blocked := containsAnyFold(text, "unsupported_country", "vpn_blocked")
-			if !blocked && (status == http.StatusOK || status == http.StatusUnauthorized ||
-				(status == http.StatusForbidden && containsAnyFold(text, "request is not allowed", "cf_details"))) {
-				clientOK = true
-			}
+		if err != nil || isCFChallenge(resp, body) {
+			return false
 		}
+		text := string(body)
+		blocked := containsAnyFold(text, "unsupported_country", "vpn_blocked")
+		return !blocked && (status == http.StatusOK || status == http.StatusUnauthorized ||
+			(status == http.StatusForbidden && containsAnyFold(text, "request is not allowed", "cf_details")))
+	}
+
+	var (
+		cookiesOK bool
+		clientOK  bool
+		wg        sync.WaitGroup
+	)
+	if ep.openaiCookieURL != "" && ep.openaiClientURL != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cookiesOK = checkCookie()
+		}()
+		clientOK = checkClient()
+		wg.Wait()
+	} else {
+		cookiesOK = checkCookie()
+		clientOK = checkClient()
 	}
 
 	switch {
@@ -124,26 +118,42 @@ func probeClaude(ctx context.Context, client *http.Client, timeout time.Duration
 	}
 
 	traceCtx, traceCancel := context.WithTimeout(ctx, timeout)
-	status, _, body, err := doGET(traceCtx, client, ep.claudeTraceURL, nil, geoBodyLimit)
-	traceCancel()
-	if err != nil || status != http.StatusOK {
-		return ""
-	}
-	_, loc := parseCFTrace(string(body))
-	if loc == "" || claudeBlockedRegions[loc] {
-		return ""
-	}
-
+	defer traceCancel()
 	loginCtx, loginCancel := context.WithTimeout(ctx, timeout)
-	loginStatus, loginResp, loginBody, loginErr := doGET(loginCtx, client, ep.claudeLoginURL, nil, defaultBodyLimit)
-	loginCancel()
-	if loginErr != nil || loginStatus == http.StatusForbidden || loginStatus == http.StatusUnavailableForLegalReasons || loginStatus >= 500 {
+	defer loginCancel()
+
+	var (
+		loginOK bool
+		wg      sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		loginStatus, loginResp, loginBody, loginErr := doGET(loginCtx, client, ep.claudeLoginURL, nil, defaultBodyLimit)
+		if loginErr != nil || loginStatus == http.StatusForbidden || loginStatus == http.StatusUnavailableForLegalReasons || loginStatus >= 500 {
+			return
+		}
+		if loginResp != nil && loginResp.Request != nil && containsAnyFold(loginResp.Request.URL.Path, "app-unavailable", "unavailable") {
+			return
+		}
+		if containsAnyFold(string(loginBody), "claude isn't available", "app-unavailable") {
+			return
+		}
+		loginOK = true
+	}()
+
+	status, _, body, err := doGET(traceCtx, client, ep.claudeTraceURL, nil, geoBodyLimit)
+	var loc string
+	if err == nil && status == http.StatusOK {
+		_, loc = parseCFTrace(string(body))
+	}
+	if loc == "" || claudeBlockedRegions[loc] {
+		loginCancel()
+		wg.Wait()
 		return ""
 	}
-	if loginResp != nil && loginResp.Request != nil && containsAnyFold(loginResp.Request.URL.Path, "app-unavailable", "unavailable") {
-		return ""
-	}
-	if containsAnyFold(string(loginBody), "claude isn't available", "app-unavailable") {
+	wg.Wait()
+	if !loginOK {
 		return ""
 	}
 
@@ -158,7 +168,7 @@ func probeGemini(ctx context.Context, client *http.Client, timeout time.Duration
 		return "", ""
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, _, body, err := doGET(reqCtx, client, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, largeBodyLimit)
+	status, _, body, err := doGET(reqCtx, client, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, unlockBodyLimit)
 	cancel()
 	if err != nil || status != http.StatusOK {
 		return "", ""
@@ -222,7 +232,7 @@ func probeYouTube(ctx context.Context, client *http.Client, timeout time.Duratio
 		"Accept-Language": "en-US,en;q=0.9",
 		"Cookie":          "CONSENT=YES+cb.20210328-17-p0.en+FX+417",
 	}
-	status, _, body, err := doGET(reqCtx, client, ep.youtubeRedURL, headers, largeBodyLimit)
+	status, _, body, err := doGET(reqCtx, client, ep.youtubeRedURL, headers, unlockBodyLimit)
 	cancel()
 	if err != nil || status != http.StatusOK {
 		return "", ""
@@ -239,12 +249,31 @@ func probeYouTube(ctx context.Context, client *http.Client, timeout time.Duratio
 }
 
 func probeNetflix(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) string {
+	origCtx, origCancel := context.WithCancel(ctx)
+	defer origCancel()
+
+	var (
+		origOK bool
+		wg     sync.WaitGroup
+	)
+	if ep.netflixOrigURL != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			origOK = checkNetflixTitle(origCtx, client, timeout, ep.netflixOrigURL)
+		}()
+	}
+
 	for _, titleURL := range ep.netflixTitleURLs {
 		if checkNetflixTitle(ctx, client, timeout, titleURL) {
+			origCancel()
+			wg.Wait()
 			return "NF"
 		}
 	}
-	if ep.netflixOrigURL != "" && checkNetflixTitle(ctx, client, timeout, ep.netflixOrigURL) {
+
+	wg.Wait()
+	if origOK {
 		return "NF⁻"
 	}
 	return ""
@@ -264,31 +293,66 @@ func checkNetflixTitle(ctx context.Context, client *http.Client, timeout time.Du
 }
 
 func probeDisney(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) bool {
-	if ep.disneyDevicesURL != "" {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		payload := []byte(`{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"macosx","attributes":{}}`)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep.disneyDevicesURL, bytes.NewReader(payload))
-		if err == nil {
-			req.Header.Set("User-Agent", browserUserAgent)
-			req.Header.Set("Content-Type", "application/json")
-			resp, doErr := client.Do(req)
-			if doErr == nil {
-				body, _ := readBounded(resp.Body, geoBodyLimit)
-				drainAndClose(resp.Body)
-				if resp.StatusCode == http.StatusForbidden || containsAnyFold(string(body), "forbidden-location", "location.banned") {
-					cancel()
-					return false
-				}
-			}
-		}
-		cancel()
-	}
-
 	if ep.disneyWebURL == "" {
 		return false
 	}
+	if ep.disneyDevicesURL == "" {
+		return checkDisneyWeb(ctx, client, timeout, ep.disneyWebURL)
+	}
+
+	webCtx, webCancel := context.WithCancel(ctx)
+	defer webCancel()
+
+	var (
+		webOK bool
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		webOK = checkDisneyWeb(webCtx, client, timeout, ep.disneyWebURL)
+	}()
+
+	if checkDisneyDevicesBlocked(ctx, client, timeout, ep.disneyDevicesURL) {
+		webCancel()
+		wg.Wait()
+		return false
+	}
+
+	wg.Wait()
+	return webOK
+}
+
+func checkDisneyDevicesBlocked(ctx context.Context, client *http.Client, timeout time.Duration, devicesURL string) bool {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, resp, body, err := doGET(reqCtx, client, ep.disneyWebURL, nil, defaultBodyLimit)
+	defer cancel()
+
+	release, err := acquireRequestSem(reqCtx)
+	if err != nil {
+		return false
+	}
+	defer release()
+
+	payload := []byte(`{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"macosx","attributes":{}}`)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, devicesURL, bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer drainAndClose(resp.Body)
+
+	body, _ := readBounded(resp.Body, geoBodyLimit)
+	return resp.StatusCode == http.StatusForbidden || containsAnyFold(string(body), "forbidden-location", "location.banned")
+}
+
+func checkDisneyWeb(ctx context.Context, client *http.Client, timeout time.Duration, webURL string) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	status, resp, body, err := doGET(reqCtx, client, webURL, nil, defaultBodyLimit)
 	cancel()
 	if err != nil || status != http.StatusOK {
 		return false
@@ -304,7 +368,7 @@ func probeTikTok(ctx context.Context, client *http.Client, timeout time.Duration
 		return ""
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, _, body, err := doGET(reqCtx, client, ep.tiktokURL, nil, largeBodyLimit)
+	status, _, body, err := doGET(reqCtx, client, ep.tiktokURL, nil, unlockBodyLimit)
 	cancel()
 	if err != nil || status != http.StatusOK {
 		return ""

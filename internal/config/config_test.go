@@ -26,6 +26,18 @@ func TestLoad(t *testing.T) {
 				if cfg.Timeout() != 6*time.Second {
 					t.Errorf("Timeout() = %v, want 6s", cfg.Timeout())
 				}
+				if cfg.LivenessConcurrency != 128 {
+					t.Errorf("LivenessConcurrency = %d, want 128", cfg.LivenessConcurrency)
+				}
+				if cfg.SpeedConcurrency != 16 {
+					t.Errorf("SpeedConcurrency = %d, want 16", cfg.SpeedConcurrency)
+				}
+				if cfg.MediaConcurrency != 32 {
+					t.Errorf("MediaConcurrency = %d, want 32", cfg.MediaConcurrency)
+				}
+				if cfg.SSEDuration() != 4*time.Second || cfg.SSEMaxGap() != 2*time.Second {
+					t.Errorf("unexpected default SSE durations: %v / %v", cfg.SSEDuration(), cfg.SSEMaxGap())
+				}
 				if !cfg.HasPlatform("SSE") || !cfg.HasPlatform("claude") {
 					t.Error("expected default platforms to include sse and claude")
 				}
@@ -197,5 +209,79 @@ sub-urls:
 		t.Fatal("LoadSubs() expected error for malformed URL")
 	} else if strings.Contains(err.Error(), "supersecret") {
 		t.Fatalf("LoadSubs() leaked secret token in error: %v", err)
+	}
+}
+
+func TestLoadSubCandidates(t *testing.T) {
+	now := time.Date(2026, time.March, 7, 12, 0, 0, 0, time.UTC)
+	got, err := buildSubCandidates([]string{
+		"https://sub.example.com/static?token=1",
+		"   ",
+		"https://sub.example.com/{Ymd}.yaml",
+		"https://sub.example.com/{Y}-{m}-{d}.yaml",
+		"https://sub.example.com/{y_m_d}.yaml",
+		"https://sub.example.com/{mm}/{dd}.yaml",
+		"https://sub.example.com/{m}/{d}.yaml",
+		"https://sub.example.com/{ymd}.yaml",
+		"https://sub.example.com/{y-m-d}.yaml",
+	}, now)
+	if err != nil {
+		t.Fatalf("buildSubCandidates() unexpected error: %v", err)
+	}
+	want := [][]string{
+		{"https://sub.example.com/static?token=1"},
+		{"https://sub.example.com/20260307.yaml", "https://sub.example.com/20260306.yaml"},
+		{"https://sub.example.com/2026-03-07.yaml", "https://sub.example.com/2026-03-06.yaml"},
+		{"https://sub.example.com/2026_03_07.yaml", "https://sub.example.com/2026_03_06.yaml"},
+		{"https://sub.example.com/03/07.yaml", "https://sub.example.com/03/06.yaml"},
+		{"https://sub.example.com/3/7.yaml", "https://sub.example.com/3/6.yaml"},
+		{"https://sub.example.com/20260307.yaml", "https://sub.example.com/20260306.yaml"},
+		{"https://sub.example.com/2026-03-07.yaml", "https://sub.example.com/2026-03-06.yaml"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("buildSubCandidates() = %v, want %v", got, want)
+	}
+
+	// Dedupe when placeholders expand to the same value across today and yesterday
+	deduped, err := buildSubCandidates([]string{"https://sub.example.com/{mm}/list.yaml"}, now)
+	if err != nil {
+		t.Fatalf("buildSubCandidates() month-only error: %v", err)
+	}
+	wantDeduped := [][]string{{"https://sub.example.com/03/list.yaml"}}
+	if !reflect.DeepEqual(deduped, wantDeduped) {
+		t.Fatalf("buildSubCandidates() deduped = %v, want %v", deduped, wantDeduped)
+	}
+
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "subs.yaml")
+	if err := os.WriteFile(validPath, []byte("sub-urls:\n  - \"https://sub.example.com/{Ymd}.yaml\"\n  - \"https://sub.example.com/plain\"\n"), 0o600); err != nil {
+		t.Fatalf("write subs file: %v", err)
+	}
+	loaded, err := LoadSubCandidates(validPath)
+	if err != nil {
+		t.Fatalf("LoadSubCandidates() unexpected error: %v", err)
+	}
+	if len(loaded) != 2 || len(loaded[0]) != 2 || len(loaded[1]) != 1 {
+		t.Fatalf("LoadSubCandidates() unexpected shape: %v", loaded)
+	}
+
+	badPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badPath, []byte("sub-urls:\n  - \"ftp://sub.example.com/a?token=supersecret\"\n"), 0o600); err != nil {
+		t.Fatalf("write bad subs file: %v", err)
+	}
+	if _, err := LoadSubCandidates(badPath); err == nil {
+		t.Fatal("LoadSubCandidates() expected error for non-http scheme")
+	} else if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("LoadSubCandidates() leaked secret token in error: %v", err)
+	}
+
+	malformedPath := filepath.Join(dir, "malformed.yaml")
+	if err := os.WriteFile(malformedPath, []byte("sub-urls:\n  - \"https://sub.example.com/{Ymd}?token=supersecret\x7f\"\n"), 0o600); err != nil {
+		t.Fatalf("write malformed subs file: %v", err)
+	}
+	if _, err := LoadSubCandidates(malformedPath); err == nil {
+		t.Fatal("LoadSubCandidates() expected error for malformed URL")
+	} else if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("LoadSubCandidates() leaked secret token in error: %v", err)
 	}
 }

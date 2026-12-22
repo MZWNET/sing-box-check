@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -19,9 +21,30 @@ import (
 )
 
 const (
-	maxTotalSubBytes = 128 << 20
-	maxStderrBytes   = 4 << 10
+	maxTotalSubBytes           = 128 << 20
+	maxStderrBytes             = 4 << 10
+	defaultSubFetchConcurrency = 8
+	geoStubPrefix              = "__sbc_geo_"
 )
+
+// ProgressPhase identifies the current ingestion stage
+type ProgressPhase string
+
+const (
+	PhaseFetch   ProgressPhase = "fetch"
+	PhaseConvert ProgressPhase = "convert"
+	PhaseDone    ProgressPhase = "done"
+)
+
+// ProgressEvent reports ingestion progress snapshots
+type ProgressEvent struct {
+	Phase      ProgressPhase
+	SubsDone   int
+	SubsTotal  int
+	SubsOK     int
+	Candidates int
+	SelfCount  int
+}
 
 // Candidate represents one deduplicated outbound or endpoint ready for probing.
 type Candidate struct {
@@ -44,14 +67,17 @@ type Result struct {
 
 // Options configures candidate ingestion across all configured sources.
 type Options struct {
-	SubURLs          []string
-	SelfClashPaths   []string
-	SelfSingBoxPaths []string
-	PreviousState    *state.File
-	EntryGeoDB       string
-	Clash2SingBoxBin string
-	SubFetchTimeout  time.Duration
-	SubFetchRetries  int
+	SubURLs             []string
+	SubURLCandidates    [][]string
+	SubFetchConcurrency int
+	SelfClashPaths      []string
+	SelfSingBoxPaths    []string
+	PreviousState       *state.File
+	EntryGeoDB          string
+	Clash2SingBoxBin    string
+	SubFetchTimeout     time.Duration
+	SubFetchRetries     int
+	OnProgress          func(ProgressEvent)
 }
 
 type singBoxDoc struct {
@@ -79,55 +105,107 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}()
 
 	var (
-		res    Result
-		ranked []rankedCandidate
-		detour []json.RawMessage
+		res         Result
+		ranked      []rankedCandidate
+		detour      []json.RawMessage
+		progressMu  sync.Mutex
+		convertSent bool
+		subsTotal   int
+		subsOK      int
 	)
+	emit := func(ev ProgressEvent) {
+		if opts.OnProgress == nil {
+			return
+		}
+		progressMu.Lock()
+		opts.OnProgress(ev)
+		progressMu.Unlock()
+	}
+	emitConvert := func() {
+		if convertSent {
+			return
+		}
+		convertSent = true
+		emit(ProgressEvent{
+			Phase:     PhaseConvert,
+			SubsDone:  subsTotal,
+			SubsTotal: subsTotal,
+			SubsOK:    subsOK,
+		})
+	}
 
-	if len(opts.SubURLs) > 0 {
+	slots := resolveSubSlots(opts)
+	subsTotal = len(slots)
+	if subsTotal > 0 {
 		client := newDirectClient(timeout)
 		defer client.CloseIdleConnections()
 
+		slotResults := fetchSubSlots(ctx, client, slots, opts.SubFetchConcurrency, opts.SubFetchRetries, func(done, ok int) {
+			emit(ProgressEvent{
+				Phase:     PhaseFetch,
+				SubsDone:  done,
+				SubsTotal: subsTotal,
+				SubsOK:    ok,
+			})
+		})
+
 		var (
-			subProxies    []any
-			totalSubBytes int64
+			subProxies      []any
+			subSingBoxCands []Candidate
+			totalSubBytes   int64
 		)
-		for i, rawURL := range opts.SubURLs {
-			payload, err := fetchSubscription(ctx, client, rawURL, opts.SubFetchRetries)
-			if err != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d]: %v", i, err))
+		for i, sr := range slotResults {
+			if sr.err != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d]: %v", i, sr.err))
 				continue
 			}
-			if totalSubBytes+int64(len(payload)) > maxTotalSubBytes {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d] (%s): aggregate subscription size exceeds 128 MiB limit", i, redactURL(rawURL)))
+			if totalSubBytes+sr.rawSize > maxTotalSubBytes {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d] (%s): aggregate subscription size exceeds 128 MiB limit", i, redactURL(sr.usedURL)))
 				break
 			}
-			totalSubBytes += int64(len(payload))
-			clashYAML, err := normalizeToClashYAML(payload)
-			if err != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d] (%s): %v", i, redactURL(rawURL), err))
-				continue
+			totalSubBytes += sr.rawSize
+			subsOK++
+			subProxies = append(subProxies, sr.parsed.clashProxies...)
+			if sr.parsed.singBoxDoc != nil {
+				cands, aux, err := extractSingBoxEntries([]labeledSingBoxDoc{{label: fmt.Sprintf("sub-urls[%d]", i), doc: *sr.parsed.singBoxDoc}}, state.OriginSubscription, false, false)
+				if err != nil {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d] (%s): %v", i, redactURL(sr.usedURL), err))
+					continue
+				}
+				subSingBoxCands = append(subSingBoxCands, cands...)
+				detour = append(detour, aux...)
 			}
-			proxies, err := extractClashProxies(clashYAML)
-			if err != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("sub-urls[%d] (%s): %v", i, redactURL(rawURL), err))
-				continue
-			}
-			subProxies = append(subProxies, proxies...)
 		}
-		if len(subProxies) > 0 {
-			combined, err := yaml.Marshal(map[string]any{"proxies": subProxies})
+
+		var geoStubs []any
+		if opts.EntryGeoDB != "" {
+			geoStubs = buildGeoStubs(subSingBoxCands)
+		}
+		if len(subProxies) > 0 || len(geoStubs) > 0 {
+			allProxies := make([]any, 0, len(subProxies)+len(geoStubs))
+			allProxies = append(allProxies, subProxies...)
+			allProxies = append(allProxies, geoStubs...)
+			combined, err := yaml.Marshal(map[string]any{"proxies": allProxies})
 			if err != nil {
 				return Result{}, fmt.Errorf("marshal subscription proxies: %w", err)
 			}
+			emitConvert()
 			cands, aux, err := convertClashYAML(ctx, bin, opts.EntryGeoDB, tmpDir, "subscription", combined, state.OriginSubscription, false)
 			if err != nil {
 				return Result{}, fmt.Errorf("convert subscriptions: %w", err)
+			}
+			if len(geoStubs) > 0 {
+				var geoByHost map[string]string
+				cands, geoByHost = extractGeoStubResults(cands)
+				applyEntryCountries(subSingBoxCands, geoByHost)
 			}
 			for _, c := range cands {
 				ranked = append(ranked, rankedCandidate{candidate: c, rank: rankFreshSub})
 			}
 			detour = append(detour, aux...)
+		}
+		for _, c := range subSingBoxCands {
+			ranked = append(ranked, rankedCandidate{candidate: c, rank: rankFreshSub})
 		}
 	}
 
@@ -153,6 +231,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			if err != nil {
 				return Result{}, fmt.Errorf("marshal self-clash proxies: %w", err)
 			}
+			emitConvert()
 			cands, aux, err := convertClashYAML(ctx, bin, opts.EntryGeoDB, tmpDir, "self-clash", combined, state.OriginSelfClash, true)
 			if err != nil {
 				return Result{}, fmt.Errorf("convert self-clash: %w", err)
@@ -216,10 +295,97 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	selfCount := 0
+	for _, c := range candidates {
+		if c.IsSelf {
+			selfCount++
+		}
+	}
+	emit(ProgressEvent{
+		Phase:      PhaseDone,
+		SubsDone:   subsTotal,
+		SubsTotal:  subsTotal,
+		SubsOK:     subsOK,
+		Candidates: len(candidates),
+		SelfCount:  selfCount,
+	})
 	res.Warnings = append(res.Warnings, missingDetourWarnings(candidates, prunedDetours)...)
 	res.Candidates = candidates
 	res.DetourOutbounds = prunedDetours
 	return res, nil
+}
+
+type subSlotResult struct {
+	usedURL string
+	rawSize int64
+	parsed  parsedPayload
+	err     error
+}
+
+type labeledSingBoxDoc struct {
+	label string
+	doc   singBoxDoc
+}
+
+func resolveSubSlots(opts Options) [][]string {
+	if len(opts.SubURLCandidates) > 0 {
+		return opts.SubURLCandidates
+	}
+	if len(opts.SubURLs) == 0 {
+		return nil
+	}
+	slots := make([][]string, len(opts.SubURLs))
+	for i, u := range opts.SubURLs {
+		slots[i] = []string{u}
+	}
+	return slots
+}
+
+func fetchSubSlots(ctx context.Context, client *http.Client, slots [][]string, concurrency, retries int, onDone func(done, ok int)) []subSlotResult {
+	if concurrency <= 0 {
+		concurrency = defaultSubFetchConcurrency
+	}
+	workers := min(len(slots), max(concurrency, 1))
+	results := make([]subSlotResult, len(slots))
+	jobs := make(chan int, len(slots))
+	for i := range slots {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		stateMu sync.Mutex
+		done    int
+		ok      int
+		wg      sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				usedURL, rawSize, parsed, err := fetchSlot(ctx, client, slots[idx], retries, nil)
+				results[idx] = subSlotResult{
+					usedURL: usedURL,
+					rawSize: rawSize,
+					parsed:  parsed,
+					err:     err,
+				}
+				stateMu.Lock()
+				done++
+				if err == nil {
+					ok++
+				}
+				curDone, curOK := done, ok
+				stateMu.Unlock()
+				if onDone != nil {
+					onDone(curDone, curOK)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 func extractClashProxies(clashYAML []byte) ([]any, error) {
@@ -359,6 +525,22 @@ func parseConvertedDoc(data []byte, origin string, isSelf bool) ([]Candidate, []
 }
 
 func loadSelfSingBox(paths []string) ([]Candidate, []json.RawMessage, error) {
+	docs := make([]labeledSingBoxDoc, 0, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read self-singbox %s: %w", path, err)
+		}
+		var doc singBoxDoc
+		if err := json.Unmarshal(data, &doc); err != nil {
+			return nil, nil, fmt.Errorf("parse self-singbox %s: %w", path, err)
+		}
+		docs = append(docs, labeledSingBoxDoc{label: path, doc: doc})
+	}
+	return extractSingBoxEntries(docs, state.OriginSelfSingBox, true, true)
+}
+
+func extractSingBoxEntries(docs []labeledSingBoxDoc, origin string, isSelf, strict bool) ([]Candidate, []json.RawMessage, error) {
 	type item struct {
 		kind   string
 		tag    string
@@ -370,20 +552,15 @@ func loadSelfSingBox(paths []string) ([]Candidate, []json.RawMessage, error) {
 	var items []item
 	detourRefs := make(map[string]bool)
 
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, nil, fmt.Errorf("read self-singbox %s: %w", path, err)
-		}
-		var doc singBoxDoc
-		if err := json.Unmarshal(data, &doc); err != nil {
-			return nil, nil, fmt.Errorf("parse self-singbox %s: %w", path, err)
-		}
+	for _, ld := range docs {
 		collect := func(raws []json.RawMessage, kind string) error {
 			for i, raw := range raws {
 				obj, err := decodeObject(raw)
 				if err != nil {
-					return fmt.Errorf("parse self-singbox %s %s[%d]: %w", path, kind, i, err)
+					if strict {
+						return fmt.Errorf("parse self-singbox %s %s[%d]: %w", ld.label, kind, i, err)
+					}
+					continue
 				}
 				typ := stringField(obj, "type")
 				tag := stringField(obj, "tag")
@@ -405,10 +582,10 @@ func loadSelfSingBox(paths []string) ([]Candidate, []json.RawMessage, error) {
 			}
 			return nil
 		}
-		if err := collect(doc.Outbounds, state.KindOutbound); err != nil {
+		if err := collect(ld.doc.Outbounds, state.KindOutbound); err != nil {
 			return nil, nil, err
 		}
-		if err := collect(doc.Endpoints, state.KindEndpoint); err != nil {
+		if err := collect(ld.doc.Endpoints, state.KindEndpoint); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -423,21 +600,80 @@ func loadSelfSingBox(paths []string) ([]Candidate, []json.RawMessage, error) {
 			continue
 		}
 		cands = append(cands, Candidate{
-			Origin:     state.OriginSelfSingBox,
+			Origin:     origin,
 			Kind:       it.kind,
 			BaseTag:    it.tag,
 			ServerHost: it.server,
 			DetourTag:  it.detour,
 			RawJSON:    it.raw,
-			IsSelf:     true,
+			IsSelf:     isSelf,
 		})
 	}
 	return cands, aux, nil
 }
 
+func buildGeoStubs(cands []Candidate) []any {
+	seen := make(map[string]bool)
+	var stubs []any
+	for _, c := range cands {
+		if c.EntryCountry != "" {
+			continue
+		}
+		host := strings.TrimSpace(c.ServerHost)
+		if host == "" || strings.ContainsAny(host, " \t\r\n") {
+			continue
+		}
+		key := strings.ToLower(host)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		stubs = append(stubs, map[string]any{
+			"name":   geoStubPrefix + host,
+			"type":   "socks5",
+			"server": host,
+			"port":   1080,
+		})
+	}
+	return stubs
+}
+
+func extractGeoStubResults(cands []Candidate) ([]Candidate, map[string]string) {
+	filtered := make([]Candidate, 0, len(cands))
+	var geoByHost map[string]string
+	for _, c := range cands {
+		if strings.HasPrefix(c.BaseTag, geoStubPrefix) {
+			if c.EntryCountry != "" {
+				if geoByHost == nil {
+					geoByHost = make(map[string]string)
+				}
+				host := strings.TrimPrefix(c.BaseTag, geoStubPrefix)
+				geoByHost[strings.ToLower(host)] = c.EntryCountry
+			}
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	return filtered, geoByHost
+}
+
+func applyEntryCountries(cands []Candidate, geoByHost map[string]string) {
+	if len(geoByHost) == 0 {
+		return
+	}
+	for i := range cands {
+		if cands[i].EntryCountry != "" {
+			continue
+		}
+		if cc := geoByHost[strings.ToLower(strings.TrimSpace(cands[i].ServerHost))]; cc != "" {
+			cands[i].EntryCountry = cc
+		}
+	}
+}
+
 func isGroupOrBuiltinType(typ string) bool {
 	switch typ {
-	case "selector", "urltest", "balancer", "direct", "block":
+	case "selector", "urltest", "balancer", "direct", "block", "dns":
 		return true
 	default:
 		return false

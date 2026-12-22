@@ -34,6 +34,12 @@ func checkSSHBanner(ctx context.Context, dial DialFunc, target string, timeout t
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	release, err := acquireRequestSem(attemptCtx)
+	if err != nil {
+		return false
+	}
+	defer release()
+
 	conn, err := dial(attemptCtx, "tcp", target)
 	if err != nil {
 		return false

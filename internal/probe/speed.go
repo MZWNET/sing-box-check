@@ -9,15 +9,19 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
 )
 
 const (
-	bytesPerKiB       = 1024
-	bytesPerMiB       = 1024 * 1024
-	maxRateChunkBytes = 32 * 1024
+	bytesPerKiB           = 1024
+	bytesPerMiB           = 1024 * 1024
+	maxRateChunkBytes     = 32 * 1024
+	maxSpeedAttempts      = 2
+	dnsResolveConcurrency = 16
+	dnsResolveTimeout     = 1500 * time.Millisecond
 )
 
 func resolveSpeedURLs(configured string, pool []string) []string {
@@ -27,25 +31,23 @@ func resolveSpeedURLs(configured string, pool []string) []string {
 	return []string{configured}
 }
 
-func probeSpeed(ctx context.Context, client *http.Client, c Candidate, idx int, urls []string, opts Options, subnets *subnetLimiter, globalLimiter *rate.Limiter) (int64, bool) {
+func probeSpeed(ctx context.Context, client *http.Client, c Candidate, idx int, urls []string, opts Options, globalLimiter *rate.Limiter) (int64, bool) {
 	if c.IsSelf || len(urls) == 0 {
 		return 0, false
 	}
 
-	release, err := subnets.acquire(ctx, subnetKey(c.ServerHost))
-	if err != nil {
-		return 0, false
+	idleTimeout := opts.DownloadTimeout
+	if opts.Timeout > 0 {
+		idleTimeout = min(opts.Timeout, opts.DownloadTimeout)
 	}
-	defer release()
-
 	maxBytes := int64(opts.DownloadMB) * bytesPerMiB
 	startIdx := idx % len(urls)
-	for offset := range urls {
+	for offset := range min(len(urls), maxSpeedAttempts) {
 		if ctx.Err() != nil {
 			return 0, false
 		}
 		targetURL := urls[(startIdx+offset)%len(urls)]
-		speedKBps, ok, timedOut := downloadOnce(ctx, client, targetURL, opts.DownloadTimeout, maxBytes, globalLimiter)
+		speedKBps, ok, timedOut := downloadOnce(ctx, client, targetURL, opts.DownloadTimeout, idleTimeout, maxBytes, globalLimiter)
 		if ok {
 			return speedKBps, true
 		}
@@ -56,7 +58,7 @@ func probeSpeed(ctx context.Context, client *http.Client, c Candidate, idx int, 
 	return 0, false
 }
 
-func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeout time.Duration, maxBytes int64, globalLimiter *rate.Limiter) (int64, bool, bool) {
+func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeout, idleTimeout time.Duration, maxBytes int64, globalLimiter *rate.Limiter) (int64, bool, bool) {
 	dlCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -86,6 +88,17 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 		}
 	}
 
+	var idleTimedOut atomic.Bool
+	var idleTimer *time.Timer
+	if idleTimeout > 0 {
+		// Guard against mid-stream 0-byte stalls before DownloadTimeout expires
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			idleTimedOut.Store(true)
+			cancel()
+		})
+		defer idleTimer.Stop()
+	}
+
 	start := time.Now()
 	buf := make([]byte, maxRateChunkBytes)
 	var bytesRead int64
@@ -94,6 +107,9 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 		n, err := reader.Read(buf)
 		if n > 0 {
 			bytesRead += int64(n)
+			if idleTimer != nil {
+				idleTimer.Reset(idleTimeout)
+			}
 		}
 		if err != nil {
 			readErr = err
@@ -106,7 +122,7 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 		return 0, false, false
 	}
 	// Timeout with bytes received still yields sampled throughput for MinSpeedKBps.
-	dlTimedOut := errors.Is(readErr, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
+	dlTimedOut := idleTimedOut.Load() || errors.Is(readErr, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
 	if bytesRead > 0 && (readErr == nil || errors.Is(readErr, io.EOF) || dlTimedOut) {
 		speedKBps := int64(float64(bytesRead) / float64(bytesPerKiB) / elapsed.Seconds())
 		return speedKBps, true, false
@@ -138,62 +154,216 @@ func (r *rateLimitedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-type subnetLimiter struct {
-	mu    sync.Mutex
-	limit int
-	sems  map[string]chan struct{}
+type speedQueue struct {
+	ctx      context.Context
+	stopFunc func() bool
+	limit    int
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	order    []string
+	queues   map[string][]int
+	inFlight map[string]int
+	closed   bool
 }
 
-func newSubnetLimiter(limit int) *subnetLimiter {
-	return &subnetLimiter{
-		limit: limit,
-		sems:  make(map[string]chan struct{}),
+func newSpeedQueue(ctx context.Context, limit int) *speedQueue {
+	q := &speedQueue{
+		ctx:      ctx,
+		limit:    limit,
+		queues:   make(map[string][]int),
+		inFlight: make(map[string]int),
+	}
+	q.cond = sync.NewCond(&q.mu)
+	q.stopFunc = context.AfterFunc(ctx, func() {
+		q.mu.Lock()
+		q.cond.Broadcast()
+		q.mu.Unlock()
+	})
+	return q
+}
+
+func (q *speedQueue) stop() {
+	if q.stopFunc != nil {
+		q.stopFunc()
 	}
 }
 
-func (s *subnetLimiter) acquire(ctx context.Context, key string) (func(), error) {
-	if s == nil || s.limit <= 0 || key == "" {
-		return func() {}, nil
+func (q *speedQueue) push(idx int, key string) {
+	q.mu.Lock()
+	if _, exists := q.queues[key]; !exists {
+		q.order = append(q.order, key)
 	}
-	s.mu.Lock()
-	ch, ok := s.sems[key]
-	if !ok {
-		ch = make(chan struct{}, s.limit)
-		s.sems[key] = ch
-	}
-	s.mu.Unlock()
+	q.queues[key] = append(q.queues[key], idx)
+	q.cond.Signal()
+	q.mu.Unlock()
+}
 
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func (q *speedQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+func (q *speedQueue) pop() (int, string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		if q.ctx.Err() != nil {
+			return 0, "", false
+		}
+		for i, key := range q.order {
+			if q.limit > 0 && key != "" && q.inFlight[key] >= q.limit {
+				continue
+			}
+			items := q.queues[key]
+			idx := items[0]
+			if len(items) == 1 {
+				delete(q.queues, key)
+				copy(q.order[i:], q.order[i+1:])
+				q.order = q.order[:len(q.order)-1]
+			} else {
+				q.queues[key] = items[1:]
+				// Rotate active subnet to the tail so workers share capacity across subnets
+				copy(q.order[i:], q.order[i+1:])
+				q.order[len(q.order)-1] = key
+			}
+			if key != "" {
+				q.inFlight[key]++
+			}
+			return idx, key, true
+		}
+		if q.closed && len(q.order) == 0 {
+			return 0, "", false
+		}
+		q.cond.Wait()
 	}
 }
 
-// subnetKey groups IPv4 addresses by /24, IPv6 addresses by /48, and domains
-// by their last two DNS labels.
-func subnetKey(rawHost string) string {
+func (q *speedQueue) done(key string) {
+	if key == "" {
+		return
+	}
+	q.mu.Lock()
+	if q.inFlight[key] <= 1 {
+		delete(q.inFlight, key)
+	} else {
+		q.inFlight[key]--
+	}
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+type subnetCache struct {
+	mu       sync.RWMutex
+	resolved map[string]string
+}
+
+func (c *subnetCache) key(rawHost string) string {
+	host := normalizeHost(rawHost)
+	if host == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addrSubnetKey(addr)
+	}
+	if c == nil {
+		return host
+	}
+	c.mu.RLock()
+	prefix := c.resolved[host]
+	c.mu.RUnlock()
+	if prefix != "" {
+		return prefix
+	}
+	return host
+}
+
+func startSubnetResolver(ctx context.Context, candidates []Candidate) (*subnetCache, func()) {
+	if len(candidates) <= 1 || ctx.Err() != nil {
+		return nil, func() {}
+	}
+	seen := make(map[string]struct{})
+	var hosts []string
+	for _, c := range candidates {
+		if c.IsSelf {
+			continue
+		}
+		host := normalizeHost(c.ServerHost)
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		if _, exists := seen[host]; exists {
+			continue
+		}
+		seen[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return nil, func() {}
+	}
+
+	cache := &subnetCache{resolved: make(map[string]string, len(hosts))}
+	resolveCtx, cancel := context.WithCancel(ctx)
+	hostIndices := make([]int, len(hosts))
+	for i := range hostIndices {
+		hostIndices[i] = i
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runPool(resolveCtx, hostIndices, dnsResolveConcurrency, func(idx int) {
+			host := hosts[idx]
+			lookupCtx, lookupCancel := context.WithTimeout(resolveCtx, dnsResolveTimeout)
+			ips, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+			lookupCancel()
+			if err != nil || len(ips) == 0 {
+				return
+			}
+			cache.mu.Lock()
+			cache.resolved[host] = addrSubnetKey(ips[0])
+			cache.mu.Unlock()
+		})
+	}()
+	return cache, func() {
+		cancel()
+		<-done
+	}
+}
+
+func normalizeHost(rawHost string) string {
 	host := strings.TrimSpace(rawHost)
 	if host == "" {
 		return ""
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addrSubnetKey(addr)
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// subnetKey groups IPv4 addresses by /24, IPv6 addresses by /48, and keeps full normalized hostnames
+func subnetKey(rawHost string) string {
+	return subnetKeyWithMap(rawHost, nil)
+}
+
+func subnetKeyWithMap(rawHost string, resolved map[string]string) string {
+	host := normalizeHost(rawHost)
 	if host == "" {
 		return ""
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return addrSubnetKey(addr)
 	}
-	labels := strings.Split(host, ".")
-	if len(labels) >= 2 {
-		return labels[len(labels)-2] + "." + labels[len(labels)-1]
+	if prefix, ok := resolved[host]; ok && prefix != "" {
+		return prefix
 	}
 	return host
 }
@@ -217,27 +387,33 @@ func addrSubnetKey(addr netip.Addr) string {
 
 // interleaveBySubnet round-robins indices across subnet buckets so a large
 // subnet cannot occupy every speed worker ahead of other subnets.
-func interleaveBySubnet(candidates []Candidate, indices []int) []int {
+func interleaveBySubnet(candidates []Candidate, indices []int, resolved map[string]string) []int {
 	if len(indices) <= 1 {
 		return indices
 	}
 	var order []string
 	buckets := make(map[string][]int)
 	for _, idx := range indices {
-		key := subnetKey(candidates[idx].ServerHost)
+		key := subnetKeyWithMap(candidates[idx].ServerHost, resolved)
 		if _, exists := buckets[key]; !exists {
 			order = append(order, key)
 		}
 		buckets[key] = append(buckets[key], idx)
 	}
+	active := order
 	out := make([]int, 0, len(indices))
-	for depth := 0; len(out) < len(indices); depth++ {
-		for _, key := range order {
+	for depth := 0; len(active) > 0; depth++ {
+		next := active[:0]
+		for _, key := range active {
 			b := buckets[key]
 			if depth < len(b) {
 				out = append(out, b[depth])
+				if depth+1 < len(b) {
+					next = append(next, key)
+				}
 			}
 		}
+		active = next
 	}
 	return out
 }

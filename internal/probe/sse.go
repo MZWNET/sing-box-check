@@ -20,6 +20,12 @@ func probeSSE(ctx context.Context, client *http.Client, rawURL string, duration,
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	release, err := acquireRequestSem(reqCtx)
+	if err != nil {
+		return false
+	}
+	defer release()
+
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return false

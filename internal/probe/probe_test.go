@@ -209,7 +209,9 @@ func TestSubnetKey(t *testing.T) {
 		{input: "::ffff:192.0.2.42", want: "192.0.2.0/24"},
 		{input: "2001:db8:abcd:1234::1", want: "2001:db8:abcd::/48"},
 		{input: "[2001:db8:abcd:1234::1]:8443", want: "2001:db8:abcd::/48"},
-		{input: "A.B.Example.COM.:443", want: "example.com"},
+		{input: "A.B.Example.COM.:443", want: "a.b.example.com"},
+		{input: "node1.airport.co.uk", want: "node1.airport.co.uk"},
+		{input: "node2.airport.co.uk", want: "node2.airport.co.uk"},
 		{input: "localhost", want: "localhost"},
 		{input: "", want: ""},
 	}
@@ -219,6 +221,69 @@ func TestSubnetKey(t *testing.T) {
 				t.Fatalf("subnetKey(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSubnetKeyWithMapAndInterleave(t *testing.T) {
+	resolved := map[string]string{
+		"a.example.com": "198.51.100.0/24",
+		"b.other.net":   "198.51.100.0/24",
+	}
+	if gotA, gotB := subnetKeyWithMap("A.Example.COM:443", resolved), subnetKeyWithMap("b.other.net.", resolved); gotA != "198.51.100.0/24" || gotA != gotB {
+		t.Fatalf("resolved domains did not share /24 bucket: a=%q b=%q", gotA, gotB)
+	}
+	if got1, got2 := subnetKeyWithMap("hk1.airport.example.com", resolved), subnetKeyWithMap("sg1.airport.example.com", resolved); got1 == got2 {
+		t.Fatalf("unresolved subdomains collided: %q == %q", got1, got2)
+	}
+
+	candidates := []Candidate{
+		{ID: "r1", ServerHost: "a.example.com"},
+		{ID: "r2", ServerHost: "b.other.net"},
+		{ID: "u1", ServerHost: "hk1.airport.example.com"},
+		{ID: "u2", ServerHost: "sg1.airport.example.com"},
+	}
+	got := interleaveBySubnet(candidates, []int{0, 1, 2, 3}, resolved)
+	want := []int{0, 2, 3, 1}
+	if len(got) != len(want) {
+		t.Fatalf("interleaveBySubnet len = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("interleaveBySubnet = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestSpeedQueueNoHeadOfLineBlocking(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	q := newSpeedQueue(ctx, 1)
+	defer q.stop()
+	q.push(0, "198.51.100.0/24")
+	q.push(1, "198.51.100.0/24")
+
+	idx1, key1, ok := q.pop()
+	if !ok || idx1 != 0 || key1 != "198.51.100.0/24" {
+		t.Fatalf("first pop = (%d, %q, %v), want (0, 198.51.100.0/24, true)", idx1, key1, ok)
+	}
+	// Push another subnet while the first subnet is ahead in order and saturated
+	q.push(2, "203.0.113.0/24")
+	q.close()
+
+	idx2, key2, ok := q.pop()
+	if !ok || idx2 != 2 || key2 != "203.0.113.0/24" {
+		t.Fatalf("second pop = (%d, %q, %v), want (2, 203.0.113.0/24, true)", idx2, key2, ok)
+	}
+	q.done(key1)
+	idx3, key3, ok := q.pop()
+	if !ok || idx3 != 1 || key3 != "198.51.100.0/24" {
+		t.Fatalf("third pop = (%d, %q, %v), want (1, 198.51.100.0/24, true)", idx3, key3, ok)
+	}
+	q.done(key2)
+	q.done(key3)
+	if idx, key, ok := q.pop(); ok {
+		t.Fatalf("expected closed empty queue, got (%d, %q, true)", idx, key)
 	}
 }
 
@@ -800,5 +865,312 @@ func TestRunPipeline(t *testing.T) {
 	}
 	if !results[1].Alive || results[1].CFStatus != state.CFStatusNonCF || results[1].OpenAI != "GPT⁺" || !results[1].SSE || results[1].IPRiskPercent != -1 {
 		t.Fatalf("self candidate got unexpected result: %+v", results[1])
+	}
+}
+
+func TestDownloadIdleWatchdog(t *testing.T) {
+	chunk := bytes.Repeat([]byte("z"), 64*1024)
+
+	t.Run("mid-stream stall returns sampled throughput", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(chunk)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		client := newProbeClient(directDial, time.Second)
+		defer closeClient(client)
+
+		start := time.Now()
+		speedKBps, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
+		elapsed := time.Since(start)
+		if !ok || timedOut || speedKBps <= 0 {
+			t.Fatalf("downloadOnce() = (%d, %v, %v), want (>0, true, false)", speedKBps, ok, timedOut)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("idle watchdog took %v, expected prompt cancel", elapsed)
+		}
+	})
+
+	t.Run("zero-byte stall times out", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		client := newProbeClient(directDial, time.Second)
+		defer closeClient(client)
+
+		start := time.Now()
+		speedKBps, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
+		elapsed := time.Since(start)
+		if ok || !timedOut || speedKBps != 0 {
+			t.Fatalf("downloadOnce() = (%d, %v, %v), want (0, false, true)", speedKBps, ok, timedOut)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("idle watchdog took %v, expected prompt cancel", elapsed)
+		}
+	})
+}
+
+func TestStreamingPipelineAndProgress(t *testing.T) {
+	var emptyEvents []ProgressEvent
+	emptyRes := run(context.Background(), nil, Options{
+		OnProgress: func(ev ProgressEvent) { emptyEvents = append(emptyEvents, ev) },
+	}, endpoints{})
+	if len(emptyRes) != 0 || len(emptyEvents) != 1 || !emptyEvents[0].Done {
+		t.Fatalf("empty run got results=%v events=%+v", emptyRes, emptyEvents)
+	}
+
+	payload := bytes.Repeat([]byte("a"), 256*1024)
+	var (
+		twoMediaOnce sync.Once
+		twoMediaDone = make(chan struct{})
+		slowEntered  atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live":
+			w.WriteHeader(http.StatusNoContent)
+		case "/trace":
+			_, _ = w.Write([]byte("ip=203.0.113.9\nloc=US\n"))
+		case "/geo":
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.9","country_code":"US","asn_organization":"ISP"}`))
+		case "/openai-cookie", "/openai-client":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	fastSpeedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer fastSpeedSrv.Close()
+
+	slowSpeedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowEntered.Store(true)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-twoMediaDone:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer slowSpeedSrv.Close()
+
+	fastSpeedAddr := fastSpeedSrv.Listener.Addr().String()
+	slowSpeedAddr := slowSpeedSrv.Listener.Addr().String()
+	slowSpeedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == fastSpeedAddr {
+			return directDial(ctx, network, slowSpeedAddr)
+		}
+		return directDial(ctx, network, addr)
+	}
+
+	var (
+		eventsMu sync.Mutex
+		events   []ProgressEvent
+	)
+	opts := Options{
+		Timeout:          2 * time.Second,
+		DownloadTimeout:  4 * time.Second,
+		SpeedConcurrency: 2,
+		MediaConcurrency: 2,
+		MinSpeedKBps:     1,
+		DownloadMB:       1,
+		SpeedTestURL:     fastSpeedSrv.URL,
+		Platforms: map[string]bool{
+			"openai": true,
+		},
+		OnProgress: func(ev ProgressEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+			if ev.MediaDone >= 2 {
+				twoMediaOnce.Do(func() { close(twoMediaDone) })
+			}
+		},
+	}
+	ep := endpoints{
+		livenessURLs:    []string{srv.URL + "/live"},
+		cfTraceURLs:     []string{srv.URL + "/trace"},
+		geoIPURLs:       []string{srv.URL + "/geo"},
+		openaiCookieURL: srv.URL + "/openai-cookie",
+		openaiClientURL: srv.URL + "/openai-client",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	results := run(ctx, []Candidate{
+		{ID: "self", IsSelf: true, ServerHost: "127.0.0.1", Dial: directDial},
+		{ID: "fast", IsSelf: false, ServerHost: "198.51.100.1", Dial: directDial},
+		{ID: "slow", IsSelf: false, ServerHost: "198.51.100.2", Dial: slowSpeedDial},
+	}, opts, ep)
+
+	if !slowEntered.Load() {
+		t.Fatal("slow candidate never entered Stage 2")
+	}
+	select {
+	case <-twoMediaDone:
+	default:
+		t.Fatal("self and fast candidates did not finish Stage 3 while slow candidate waited in Stage 2")
+	}
+	for i, r := range results {
+		if !r.Alive || r.OpenAI != "GPT⁺" {
+			t.Fatalf("results[%d] unexpected: %+v", i, r)
+		}
+	}
+
+	eventsMu.Lock()
+	gotEvents := append([]ProgressEvent(nil), events...)
+	eventsMu.Unlock()
+	if len(gotEvents) == 0 {
+		t.Fatal("expected progress events")
+	}
+	for i, ev := range gotEvents {
+		if i > 0 {
+			prev := gotEvents[i-1]
+			if ev.AliveDone < prev.AliveDone || ev.AlivePassed < prev.AlivePassed ||
+				ev.SpeedTotal < prev.SpeedTotal || ev.SpeedDone < prev.SpeedDone || ev.SpeedPassed < prev.SpeedPassed ||
+				ev.MediaTotal < prev.MediaTotal || ev.MediaDone < prev.MediaDone {
+				t.Fatalf("non-monotonic progress event %d: prev=%+v cur=%+v", i, prev, ev)
+			}
+		}
+		if ev.AlivePassed > ev.AliveDone || ev.SpeedDone > ev.SpeedTotal || ev.SpeedPassed > ev.SpeedDone || ev.MediaDone > ev.MediaTotal {
+			t.Fatalf("invalid progress invariants at event %d: %+v", i, ev)
+		}
+		if i < len(gotEvents)-1 && ev.Done {
+			t.Fatalf("Done=true before final event %d/%d", i, len(gotEvents))
+		}
+	}
+	last := gotEvents[len(gotEvents)-1]
+	if !last.Done || last.Total != 3 || last.SelfTotal != 1 ||
+		last.AliveDone != 3 || last.AlivePassed != 3 ||
+		last.SpeedTotal != 2 || last.SpeedDone != 2 || last.SpeedPassed != 2 ||
+		last.MediaTotal != 3 || last.MediaDone != 3 {
+		t.Fatalf("unexpected final progress event: %+v", last)
+	}
+}
+
+func TestParallelStage3SubProbes(t *testing.T) {
+	delay := func(r *http.Request) bool {
+		select {
+		case <-time.After(100 * time.Millisecond):
+			return true
+		case <-r.Context().Done():
+			return false
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live":
+			w.WriteHeader(http.StatusNoContent)
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			for _, frame := range []string{"data: 1\n\n", "data: 2\n\n", "data: 3\n\n", "data: 4\n\n"} {
+				_, _ = w.Write([]byte(frame))
+				flusher.Flush()
+				select {
+				case <-time.After(70 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			<-r.Context().Done()
+		default:
+			if !delay(r) {
+				return
+			}
+			switch r.URL.Path {
+			case "/trace":
+				_, _ = w.Write([]byte("ip=203.0.113.9\nloc=US\n"))
+			case "/geo":
+				_, _ = w.Write([]byte(`{"ip":"203.0.113.9","country_code":"US","asn_organization":"ISP"}`))
+			case "/openai-cookie", "/openai-client", "/claude-login", "/copilot-api", "/nf-t1", "/nf-orig", "/disney-devices", "/disney-web":
+				w.WriteHeader(http.StatusOK)
+			case "/claude-trace":
+				_, _ = w.Write([]byte("ip=203.0.113.9\nloc=US\n"))
+			case "/gemini":
+				_, _ = w.Write([]byte(`{"countryCode":"US"}`))
+			case "/yt":
+				_, _ = w.Write([]byte(`{"countryCode":"JP"}`))
+			case "/tiktok":
+				_, _ = w.Write([]byte(`{"region":"US"}`))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ep := endpoints{
+		livenessURLs:     []string{srv.URL + "/live"},
+		cfTraceURLs:      []string{srv.URL + "/trace"},
+		geoIPURLs:        []string{srv.URL + "/geo"},
+		openaiCookieURL:  srv.URL + "/openai-cookie",
+		openaiClientURL:  srv.URL + "/openai-client",
+		claudeTraceURL:   srv.URL + "/claude-trace",
+		claudeLoginURL:   srv.URL + "/claude-login",
+		geminiURL:        srv.URL + "/gemini",
+		copilotAPIURL:    srv.URL + "/copilot-api",
+		youtubeRedURL:    srv.URL + "/yt",
+		netflixTitleURLs: []string{srv.URL + "/nf-t1"},
+		netflixOrigURL:   srv.URL + "/nf-orig",
+		disneyDevicesURL: srv.URL + "/disney-devices",
+		disneyWebURL:     srv.URL + "/disney-web",
+		tiktokURL:        srv.URL + "/tiktok",
+	}
+	opts := Options{
+		Timeout:     time.Second,
+		SSEURL:      srv.URL + "/sse",
+		SSEDuration: 280 * time.Millisecond,
+		SSEMaxGap:   200 * time.Millisecond,
+		Platforms: map[string]bool{
+			"openai":  true,
+			"claude":  true,
+			"gemini":  true,
+			"copilot": true,
+			"youtube": true,
+			"netflix": true,
+			"disney":  true,
+			"tiktok":  true,
+			"sse":     true,
+		},
+	}
+
+	start := time.Now()
+	results := run(context.Background(), []Candidate{
+		{ID: "node", IsSelf: false, ServerHost: "127.0.0.1", Dial: directDial},
+	}, opts, ep)
+	elapsed := time.Since(start)
+
+	if elapsed >= 950*time.Millisecond {
+		t.Fatalf("stage 3 sub-probes took %v, expected parallel overlap well under serial sum", elapsed)
+	}
+	got := results[0]
+	if !got.Alive || got.ExitIP != "203.0.113.9" || got.ExitCountry != "US" || got.CFStatus != state.CFStatusNonCF || got.CFCountry != "US" || got.IPRiskPercent != -1 ||
+		got.OpenAI != "GPT⁺" || got.Claude != "CL" || got.Gemini != "GM" || got.GeminiRegion != "US" || !got.Copilot ||
+		got.YouTube != "YT" || got.YouTubeRegion != "JP" || got.Netflix != "NF" || !got.Disney || got.TikTokRegion != "US" || !got.SSE {
+		t.Fatalf("unexpected parallel stage 3 result: %+v", got)
 	}
 }

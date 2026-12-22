@@ -7,12 +7,17 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mzwing/sing-box-check/internal/state"
 )
 
-const geoBodyLimit = 64 << 10 // 64 KiB
+const (
+	geoBodyLimit       = 64 << 10 // 64 KiB
+	geoFallbackBuffer  = 2500 * time.Millisecond
+	geoFallbackTimeout = 2500 * time.Millisecond
+)
 
 type geoResult struct {
 	exitIP          string
@@ -44,8 +49,18 @@ type geoIPPayload struct {
 //   - "cf-same" (HK¹⁺): CF reachable and exit is Cloudflare-owned/anycast (or only CF geo succeeded).
 //   - "non-cf" (HK²): CF reachable and exit is a non-Cloudflare IP with matching or empty CF country.
 func probeGeo(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) geoResult {
-	cfIP, cfLoc, cfOK := fetchCFTrace(ctx, client, timeout, ep.cfTraceURLs)
+	var (
+		cfIP, cfLoc string
+		cfOK        bool
+		wg          sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cfIP, cfLoc, cfOK = fetchCFTrace(ctx, client, timeout, ep.cfTraceURLs)
+	}()
 	geo, isCFExit, geoOK := fetchGeoIP(ctx, client, timeout, ep.geoIPURLs)
+	wg.Wait()
 
 	res := geoResult{
 		cfCountry: cfLoc,
@@ -75,9 +90,25 @@ func probeGeo(ctx context.Context, client *http.Client, timeout time.Duration, e
 	return res
 }
 
+func geoAttemptTimeout(attempt int, timeout time.Duration, deadline time.Time) (time.Duration, bool) {
+	if attempt == 0 {
+		return timeout, true
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0, false
+	}
+	return min(timeout, geoFallbackTimeout, remaining), true
+}
+
 func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (string, string, bool) {
-	for _, rawURL := range urls {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline := time.Now().Add(min(timeout*2, timeout+geoFallbackBuffer))
+	for i, rawURL := range urls {
+		attemptTimeout, ok := geoAttemptTimeout(i, timeout, deadline)
+		if !ok {
+			break
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		status, _, body, err := doGET(reqCtx, client, rawURL, nil, geoBodyLimit)
 		cancel()
 		if err != nil || status != http.StatusOK {
@@ -112,8 +143,13 @@ func parseCFTrace(body string) (string, string) {
 }
 
 func fetchGeoIP(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (geoResult, bool, bool) {
-	for _, rawURL := range urls {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline := time.Now().Add(min(timeout*2, timeout+geoFallbackBuffer))
+	for i, rawURL := range urls {
+		attemptTimeout, ok := geoAttemptTimeout(i, timeout, deadline)
+		if !ok {
+			break
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		status, _, body, err := doGET(reqCtx, client, rawURL, nil, geoBodyLimit)
 		cancel()
 		if err != nil || status != http.StatusOK {

@@ -42,8 +42,8 @@ func defaultConfig() Config {
 	return Config{
 		UseLastResult:       true,
 		TimeoutMs:           6000,
-		LivenessConcurrency: 64,
-		SpeedConcurrency:    8,
+		LivenessConcurrency: 128,
+		SpeedConcurrency:    16,
 		MediaConcurrency:    32,
 		SubnetConcurrency:   2,
 		MinSpeedKBps:        512,
@@ -52,8 +52,8 @@ func defaultConfig() Config {
 		TotalSpeedLimitMBps: 0,
 		SpeedTestURL:        "random",
 		SSEURL:              "https://stream.wikimedia.org/v2/stream/recentchange",
-		SSEDurationSec:      6,
-		SSEMaxGapSec:        3,
+		SSEDurationSec:      4,
+		SSEMaxGapSec:        2,
 		SSHTarget:           "github.com:22",
 		SubFetchTimeoutSec:  15,
 		SubFetchRetries:     3,
@@ -229,19 +229,13 @@ func validateHTTPURL(raw string) error {
 
 // LoadSubs reads sub-urls from a YAML file, ignoring unrelated keys and expanding date placeholders.
 func LoadSubs(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	rawURLs, err := readSubURLs(path)
 	if err != nil {
-		return nil, fmt.Errorf("read subs config %s: %w", path, err)
-	}
-	var doc struct {
-		SubURLs []string `yaml:"sub-urls"`
-	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse subs config %s: %w", path, err)
+		return nil, err
 	}
 	now := time.Now()
-	urls := make([]string, 0, len(doc.SubURLs))
-	for i, raw := range doc.SubURLs {
+	urls := make([]string, 0, len(rawURLs))
+	for i, raw := range rawURLs {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
@@ -253,6 +247,79 @@ func LoadSubs(path string) ([]string, error) {
 		urls = append(urls, expanded)
 	}
 	return urls, nil
+}
+
+// LoadSubCandidates reads sub-urls and expands date-templated entries to [today, yesterday] fallback candidates
+func LoadSubCandidates(path string) ([][]string, error) {
+	rawURLs, err := readSubURLs(path)
+	if err != nil {
+		return nil, err
+	}
+	return buildSubCandidates(rawURLs, time.Now())
+}
+
+func readSubURLs(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read subs config %s: %w", path, err)
+	}
+	var doc struct {
+		SubURLs []string `yaml:"sub-urls"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse subs config %s: %w", path, err)
+	}
+	return doc.SubURLs, nil
+}
+
+func buildSubCandidates(rawURLs []string, now time.Time) ([][]string, error) {
+	yesterday := now.AddDate(0, 0, -1)
+	groups := make([][]string, 0, len(rawURLs))
+	for i, raw := range rawURLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		todayURL := expandDatePlaceholders(trimmed, now)
+		if err := validateHTTPURL(todayURL); err != nil {
+			return nil, fmt.Errorf("sub-urls[%d]: %w", i, err)
+		}
+		if !hasDatePlaceholder(trimmed) {
+			groups = append(groups, []string{todayURL})
+			continue
+		}
+		prevURL := expandDatePlaceholders(trimmed, yesterday)
+		if err := validateHTTPURL(prevURL); err != nil {
+			return nil, fmt.Errorf("sub-urls[%d]: %w", i, err)
+		}
+		if prevURL == todayURL {
+			groups = append(groups, []string{todayURL})
+			continue
+		}
+		groups = append(groups, []string{todayURL, prevURL})
+	}
+	return groups, nil
+}
+
+var datePlaceholders = []string{
+	"{Ymd}",
+	"{ymd}",
+	"{Y}-{m}-{d}",
+	"{y-m-d}",
+	"{y_m_d}",
+	"{mm}",
+	"{dd}",
+	"{m}",
+	"{d}",
+}
+
+func hasDatePlaceholder(raw string) bool {
+	for _, token := range datePlaceholders {
+		if strings.Contains(raw, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func expandDatePlaceholders(raw string, now time.Time) string {

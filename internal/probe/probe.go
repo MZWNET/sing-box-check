@@ -4,12 +4,9 @@ package probe
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -17,10 +14,12 @@ import (
 
 const (
 	defaultTimeout             = 5 * time.Second
-	defaultLivenessConcurrency = 64
+	defaultLivenessConcurrency = 128
 	defaultSpeedConcurrency    = 16
 	defaultMediaConcurrency    = 32
 	defaultSubnetConcurrency   = 2
+	stage3SemFactor            = 6
+	minStage3SemCapacity       = 192
 	defaultDownloadTimeout     = 10 * time.Second
 	defaultDownloadMB          = 10
 	defaultSSEDuration         = 6 * time.Second
@@ -37,6 +36,20 @@ type Candidate struct {
 	IsSelf     bool
 	ServerHost string
 	Dial       DialFunc
+}
+
+// ProgressEvent reports cumulative progress snapshots across the streaming pipeline
+type ProgressEvent struct {
+	Total       int
+	SelfTotal   int
+	AliveDone   int
+	AlivePassed int
+	SpeedTotal  int
+	SpeedDone   int
+	SpeedPassed int
+	MediaTotal  int
+	MediaDone   int
+	Done        bool
 }
 
 // Options configures concurrency, thresholds, targets, and enabled platforms
@@ -57,6 +70,7 @@ type Options struct {
 	SSEMaxGap           time.Duration
 	SSHTarget           string
 	Platforms           map[string]bool
+	OnProgress          func(ProgressEvent)
 }
 
 // HasPlatform reports whether name is explicitly enabled in o.Platforms.
@@ -120,10 +134,9 @@ func defaultEndpoints() endpoints {
 			"https://cp.cloudflare.com/generate_204",
 		},
 		speedURLs: []string{
-			"https://dl.google.com/go/go1.25.1.linux-amd64.tar.gz",
+			"https://dl.google.com/go/go1.24.1.linux-amd64.tar.gz",
+			"https://cachefly.cachefly.net/10mb.test",
 			"https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-linux-amd64.tar.gz",
-			"https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz",
-			"https://speed.cloudflare.com/__down?bytes=26214400",
 		},
 		cfTraceURLs: []string{
 			"https://1.0.0.1/cdn-cgi/trace",
@@ -131,9 +144,9 @@ func defaultEndpoints() endpoints {
 			"https://chat.openai.com/cdn-cgi/trace",
 		},
 		geoIPURLs: []string{
+			"https://my.ippure.com/v1/info",
 			"https://api.ip.sb/geoip",
 			"https://ipinfo.io/json",
-			"https://my.ippure.com/v1/info",
 		},
 		ipPureURL:       "https://my.ippure.com/v1/info",
 		scamalyticsBase: "https://scamalytics.com/ip/",
@@ -197,6 +210,32 @@ func Run(ctx context.Context, candidates []Candidate, opts Options) []Result {
 	return run(ctx, candidates, opts, defaultEndpoints())
 }
 
+type progressTracker struct {
+	mu sync.Mutex
+	fn func(ProgressEvent)
+	ev ProgressEvent
+}
+
+func newProgressTracker(fn func(ProgressEvent), total, selfTotal int) *progressTracker {
+	return &progressTracker{
+		fn: fn,
+		ev: ProgressEvent{
+			Total:     total,
+			SelfTotal: selfTotal,
+		},
+	}
+}
+
+func (p *progressTracker) update(fn func(ev *ProgressEvent)) {
+	if p.fn == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fn(&p.ev)
+	p.fn(p.ev)
+}
+
 func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints) []Result {
 	opts = opts.withDefaults()
 	results := make([]Result, len(candidates))
@@ -204,12 +243,21 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 		results[i].IPRiskPercent = -1
 	}
 	if len(candidates) == 0 {
+		if opts.OnProgress != nil {
+			opts.OnProgress(ProgressEvent{Done: true})
+		}
 		return results
 	}
 
+	var selfTotal int
 	clients := make([]*http.Client, len(candidates))
+	allIndices := make([]int, len(candidates))
 	for i, c := range candidates {
+		if c.IsSelf {
+			selfTotal++
+		}
 		clients[i] = newProbeClient(c.Dial, opts.Timeout)
+		allIndices[i] = i
 	}
 	defer func() {
 		for _, client := range clients {
@@ -217,129 +265,315 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 		}
 	}()
 
-	allIndices := make([]int, len(candidates))
-	for i := range allIndices {
-		allIndices[i] = i
-	}
+	orderedIndices := interleaveBySubnet(candidates, allIndices, nil)
+	progress := newProgressTracker(opts.OnProgress, len(candidates), selfTotal)
 
-	// Stage 1: Liveness and RTT.
-	var aliveCount atomic.Int64
-	runPool(ctx, allIndices, opts.LivenessConcurrency, func(idx int) {
-		alive, coldMs, reusedMs := probeLiveness(ctx, clients[idx], opts.Timeout, ep.livenessURLs)
-		results[idx].Alive = alive
-		results[idx].ColdRTTMs = coldMs
-		results[idx].ReusedRTTMs = reusedMs
-		if alive {
-			aliveCount.Add(1)
-		} else {
-			closeClient(clients[idx])
-		}
-	})
-	fmt.Fprintf(os.Stderr, "probe: stage 1 liveness done: %d/%d alive\n", aliveCount.Load(), len(candidates))
+	nonSelfTotal := len(candidates) - selfTotal
+	speedEnabled := opts.SpeedTestURL != "" && nonSelfTotal > 0
+	// Buffer downstream queues so earlier stages never block on later ones
+	mediaChan := make(chan int, len(candidates))
+	livenessJobs := make(chan int)
 
-	// Stage 2: Speed test (subscription candidates only).
-	var speedTargets []int
-	var selfAlive int
-	for i, r := range results {
-		if !r.Alive {
-			continue
-		}
-		if candidates[i].IsSelf {
-			selfAlive++
-			continue
-		}
-		speedTargets = append(speedTargets, i)
-	}
-
-	if opts.SpeedTestURL != "" && len(speedTargets) > 0 && ctx.Err() == nil {
-		speedTargets = interleaveBySubnet(candidates, speedTargets)
-		subnets := newSubnetLimiter(opts.SubnetConcurrency)
-		var globalLimiter *rate.Limiter
+	var (
+		speedQ        *speedQueue
+		subnets       *subnetCache
+		stopResolve   = func() {}
+		globalLimiter *rate.Limiter
+		speedURLs     []string
+	)
+	if speedEnabled {
+		subnets, stopResolve = startSubnetResolver(ctx, candidates)
+		defer stopResolve()
+		speedQ = newSpeedQueue(ctx, opts.SubnetConcurrency)
+		defer speedQ.stop()
 		if opts.TotalSpeedLimitMBps > 0 {
 			bytesPerSec := opts.TotalSpeedLimitMBps * bytesPerMiB
 			burst := max(bytesPerSec, maxRateChunkBytes)
 			globalLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 		}
-		speedURLs := resolveSpeedURLs(opts.SpeedTestURL, ep.speedURLs)
-
-		var passedSpeed atomic.Int64
-		runPool(ctx, speedTargets, opts.SpeedConcurrency, func(idx int) {
-			speedKBps, ok := probeSpeed(ctx, clients[idx], candidates[idx], idx, speedURLs, opts, subnets, globalLimiter)
-			results[idx].SpeedKBps = speedKBps
-			if opts.MinSpeedKBps > 0 && (!ok || speedKBps < opts.MinSpeedKBps) {
-				results[idx].Alive = false
-				closeClient(clients[idx])
-				return
-			}
-			passedSpeed.Add(1)
-		})
-		fmt.Fprintf(os.Stderr, "probe: stage 2 speed done: %d/%d passed (%d self skipped)\n", passedSpeed.Load(), len(speedTargets), selfAlive)
-	}
-
-	// Stage 3: Geo, IP risk, unlock, SSE, and SSH.
-	var mediaTargets []int
-	for i, r := range results {
-		if r.Alive {
-			mediaTargets = append(mediaTargets, i)
-		}
-	}
-	if len(mediaTargets) == 0 || ctx.Err() != nil {
-		return results
+		speedURLs = resolveSpeedURLs(opts.SpeedTestURL, ep.speedURLs)
 	}
 
 	riskCache := newIPRiskCache()
-	var probedCount atomic.Int64
-	runPool(ctx, mediaTargets, opts.MediaConcurrency, func(idx int) {
-		c := candidates[idx]
-		r := &results[idx]
-		client := clients[idx]
-		defer closeClient(client)
+	mediaCtx := withRequestSem(ctx, max(opts.MediaConcurrency*stage3SemFactor, minStage3SemCapacity))
 
-		geo := probeGeo(ctx, client, opts.Timeout, ep)
-		r.ExitIP = geo.exitIP
-		r.ExitCountry = geo.exitCountry
-		r.CFStatus = geo.cfStatus
-		r.CFCountry = geo.cfCountry
-		if ctx.Err() != nil {
-			return
-		}
-		if opts.HasPlatform("iprisk") {
-			if geo.fraudScoreValid && geo.fraudScoreIP == geo.exitIP {
-				riskCache.seed(geo.exitIP, geo.fraudScore)
-			}
-			if r.ExitIP != "" {
-				r.IPRiskPercent = riskCache.lookup(ctx, r.ExitIP, func(fctx context.Context, canonicalIP string) (int, bool) {
-					return probeIPRisk(fctx, client, opts.Timeout, ep, canonicalIP)
+	var wg1, wg2, wg3 sync.WaitGroup
+
+	stage3Workers := min(opts.MediaConcurrency, len(candidates))
+	for range stage3Workers {
+		wg3.Add(1)
+		go func() {
+			defer wg3.Done()
+			for idx := range mediaChan {
+				if ctx.Err() != nil {
+					return
+				}
+				probeNodeStage3(mediaCtx, candidates[idx], clients[idx], opts, ep, riskCache, &results[idx])
+				closeClient(clients[idx])
+				progress.update(func(ev *ProgressEvent) {
+					ev.MediaDone++
 				})
 			}
-		}
-		if ctx.Err() != nil {
-			return
-		}
+		}()
+	}
 
-		probeUnlock(ctx, client, opts, ep, r)
-		if ctx.Err() != nil {
-			return
+	if speedEnabled {
+		stage2Workers := min(opts.SpeedConcurrency, nonSelfTotal)
+		for range stage2Workers {
+			wg2.Add(1)
+			go func() {
+				defer wg2.Done()
+				for {
+					idx, key, popped := speedQ.pop()
+					if !popped {
+						return
+					}
+					speedKBps, ok := probeSpeed(ctx, clients[idx], candidates[idx], idx, speedURLs, opts, globalLimiter)
+					speedQ.done(key)
+					results[idx].SpeedKBps = speedKBps
+					if opts.MinSpeedKBps > 0 && (!ok || speedKBps < opts.MinSpeedKBps) {
+						results[idx].Alive = false
+						closeClient(clients[idx])
+						progress.update(func(ev *ProgressEvent) {
+							ev.SpeedDone++
+						})
+						continue
+					}
+					if ctx.Err() == nil {
+						// Increment totals before enqueueing so consumers never observe done > total
+						progress.update(func(ev *ProgressEvent) {
+							ev.SpeedDone++
+							ev.SpeedPassed++
+							ev.MediaTotal++
+						})
+						mediaChan <- idx
+						continue
+					}
+					progress.update(func(ev *ProgressEvent) {
+						ev.SpeedDone++
+						ev.SpeedPassed++
+					})
+				}
+			}()
 		}
+	}
 
-		if opts.HasPlatform("sse") && shouldProbeSSE(c, *r) {
-			r.SSE = probeSSE(ctx, client, opts.SSEURL, opts.SSEDuration, opts.SSEMaxGap)
+	stage1Workers := min(opts.LivenessConcurrency, len(candidates))
+	for range stage1Workers {
+		wg1.Add(1)
+		go func() {
+			defer wg1.Done()
+			for idx := range livenessJobs {
+				if ctx.Err() != nil {
+					return
+				}
+				alive, coldMs, reusedMs := probeLiveness(ctx, clients[idx], opts.Timeout, ep.livenessURLs)
+				results[idx].Alive = alive
+				results[idx].ColdRTTMs = coldMs
+				results[idx].ReusedRTTMs = reusedMs
+				if !alive {
+					closeClient(clients[idx])
+					progress.update(func(ev *ProgressEvent) {
+						ev.AliveDone++
+					})
+					continue
+				}
+				if ctx.Err() != nil {
+					progress.update(func(ev *ProgressEvent) {
+						ev.AliveDone++
+						ev.AlivePassed++
+					})
+					continue
+				}
+				if candidates[idx].IsSelf || !speedEnabled {
+					progress.update(func(ev *ProgressEvent) {
+						ev.AliveDone++
+						ev.AlivePassed++
+						ev.MediaTotal++
+					})
+					mediaChan <- idx
+					continue
+				}
+				progress.update(func(ev *ProgressEvent) {
+					ev.AliveDone++
+					ev.AlivePassed++
+					ev.SpeedTotal++
+				})
+				speedQ.push(idx, subnets.key(candidates[idx].ServerHost))
+			}
+		}()
+	}
+
+feedLoop:
+	for _, idx := range orderedIndices {
+		select {
+		case livenessJobs <- idx:
+		case <-ctx.Done():
+			break feedLoop
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		if opts.HasPlatform("ssh") {
-			r.SSH = probeSSH(ctx, c.Dial, opts.SSHTarget, opts.Timeout)
-		}
-		probedCount.Add(1)
+	}
+	close(livenessJobs)
+
+	wg1.Wait()
+	if speedEnabled {
+		speedQ.close()
+		// Stage 1 is the only caller of subnets.key, so stop remaining lookups now
+		stopResolve()
+		wg2.Wait()
+	}
+	close(mediaChan)
+	wg3.Wait()
+
+	progress.update(func(ev *ProgressEvent) {
+		ev.Done = true
 	})
-	fmt.Fprintf(os.Stderr, "probe: stage 3 media done: %d/%d probed\n", probedCount.Load(), len(mediaTargets))
-
 	return results
 }
 
-func shouldProbeSSE(c Candidate, r Result) bool {
-	return c.IsSelf || r.OpenAI != "" || r.Claude != "" || r.Gemini != "" || r.Copilot
+func probeNodeStage3(mediaCtx context.Context, c Candidate, client *http.Client, opts Options, ep endpoints, riskCache *ipRiskCache, r *Result) {
+	var (
+		geo           geoResult
+		ipRisk        = -1
+		openAI        string
+		claude        string
+		gemini        string
+		geminiRegion  string
+		copilot       bool
+		youTube       string
+		youTubeRegion string
+		netflix       string
+		disney        bool
+		tikTokRegion  string
+		sshOK         bool
+		sseOK         bool
+	)
+
+	var (
+		sseEnabled = opts.HasPlatform("sse")
+		sseOnce    sync.Once
+		sseWG      sync.WaitGroup
+	)
+	triggerSSE := func() {
+		if !sseEnabled {
+			return
+		}
+		sseOnce.Do(func() {
+			if mediaCtx.Err() != nil {
+				return
+			}
+			sseWG.Add(1)
+			go func() {
+				defer sseWG.Done()
+				sseOK = probeSSE(mediaCtx, client, opts.SSEURL, opts.SSEDuration, opts.SSEMaxGap)
+			}()
+		})
+	}
+	if c.IsSelf {
+		triggerSSE()
+	}
+
+	var wg sync.WaitGroup
+	spawn := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+
+	spawn(func() {
+		geo = probeGeo(mediaCtx, client, opts.Timeout, ep)
+		if mediaCtx.Err() != nil || !opts.HasPlatform("iprisk") {
+			return
+		}
+		if geo.fraudScoreValid && geo.fraudScoreIP == geo.exitIP {
+			riskCache.seed(geo.exitIP, geo.fraudScore)
+		}
+		if geo.exitIP != "" {
+			ipRisk = riskCache.lookup(mediaCtx, geo.exitIP, func(fctx context.Context, canonicalIP string) (int, bool) {
+				return probeIPRisk(fctx, client, opts.Timeout, ep, canonicalIP)
+			})
+		}
+	})
+
+	if opts.HasPlatform("openai") {
+		spawn(func() {
+			openAI = probeOpenAI(mediaCtx, client, opts.Timeout, ep)
+			if openAI != "" {
+				triggerSSE()
+			}
+		})
+	}
+	if opts.HasPlatform("claude") {
+		spawn(func() {
+			claude = probeClaude(mediaCtx, client, opts.Timeout, ep)
+			if claude != "" {
+				triggerSSE()
+			}
+		})
+	}
+	if opts.HasPlatform("gemini") {
+		spawn(func() {
+			gemini, geminiRegion = probeGemini(mediaCtx, client, opts.Timeout, ep)
+			if gemini != "" {
+				triggerSSE()
+			}
+		})
+	}
+	if opts.HasPlatform("copilot") {
+		spawn(func() {
+			copilot = probeCopilot(mediaCtx, client, opts.Timeout, ep)
+			if copilot {
+				triggerSSE()
+			}
+		})
+	}
+	if opts.HasPlatform("youtube") {
+		spawn(func() {
+			youTube, youTubeRegion = probeYouTube(mediaCtx, client, opts.Timeout, ep)
+		})
+	}
+	if opts.HasPlatform("netflix") {
+		spawn(func() {
+			netflix = probeNetflix(mediaCtx, client, opts.Timeout, ep)
+		})
+	}
+	if opts.HasPlatform("disney") {
+		spawn(func() {
+			disney = probeDisney(mediaCtx, client, opts.Timeout, ep)
+		})
+	}
+	if opts.HasPlatform("tiktok") {
+		spawn(func() {
+			tikTokRegion = probeTikTok(mediaCtx, client, opts.Timeout, ep)
+		})
+	}
+	if opts.HasPlatform("ssh") {
+		spawn(func() {
+			sshOK = probeSSH(mediaCtx, c.Dial, opts.SSHTarget, opts.Timeout)
+		})
+	}
+
+	wg.Wait()
+	sseWG.Wait()
+
+	r.ExitIP = geo.exitIP
+	r.ExitCountry = geo.exitCountry
+	r.CFStatus = geo.cfStatus
+	r.CFCountry = geo.cfCountry
+	r.IPRiskPercent = ipRisk
+	r.OpenAI = openAI
+	r.Claude = claude
+	r.Gemini = gemini
+	r.GeminiRegion = geminiRegion
+	r.Copilot = copilot
+	r.YouTube = youTube
+	r.YouTubeRegion = youTubeRegion
+	r.Netflix = netflix
+	r.Disney = disney
+	r.TikTokRegion = tikTokRegion
+	r.SSH = sshOK
+	r.SSE = sseOK
 }
 
 func runPool(ctx context.Context, indices []int, concurrency int, fn func(idx int)) {

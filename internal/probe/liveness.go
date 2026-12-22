@@ -7,18 +7,32 @@ import (
 	"time"
 )
 
-const livenessBodyLimit = 64
+const (
+	livenessBodyLimit       = 64
+	livenessFallbackBuffer  = 1500 * time.Millisecond
+	livenessFallbackTimeout = 2500 * time.Millisecond
+	livenessReusedTimeout   = 2 * time.Second
+)
 
 func probeLiveness(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (bool, int64, int64) {
-	for _, rawURL := range urls {
-		coldMs, ok := measureLivenessGET(ctx, client, timeout, rawURL)
+	deadline := time.Now().Add(timeout + livenessFallbackBuffer)
+	for i, rawURL := range urls {
+		attemptTimeout := timeout
+		if i > 0 {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			attemptTimeout = min(timeout, livenessFallbackTimeout, remaining)
+		}
+		coldMs, ok := measureLivenessGET(ctx, client, attemptTimeout, rawURL)
 		if !ok {
 			if ctx.Err() != nil {
 				return false, 0, 0
 			}
 			continue
 		}
-		reusedMs, reusedOK := measureLivenessGET(ctx, client, timeout, rawURL)
+		reusedMs, reusedOK := measureLivenessGET(ctx, client, min(timeout, livenessReusedTimeout), rawURL)
 		if !reusedOK {
 			reusedMs = 0
 		}

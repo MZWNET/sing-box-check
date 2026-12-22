@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mzwing/sing-box-check/internal/state"
+	"github.com/mzwing/sing-box-check/internal/ui"
 )
 
 func TestFlagParsing(t *testing.T) {
@@ -41,8 +42,40 @@ func TestFlagParsing(t *testing.T) {
 	if !reflect.DeepEqual([]string(checkOpts.selfSingBoxPaths), []string{"s1.json", "s2.json"}) {
 		t.Fatalf("selfSingBoxPaths = %v, want [s1.json s2.json]", checkOpts.selfSingBoxPaths)
 	}
-	if checkOpts.entryGeoDB != "geo.mmdb" || checkOpts.singBoxBin != "/bin/sb" || checkOpts.clash2SingBoxBin != "/bin/c2sb" {
+	if checkOpts.entryGeoDB != "geo.mmdb" || checkOpts.singBoxBin != "/bin/sb" || checkOpts.clash2SingBoxBin != "/bin/c2sb" || checkOpts.progressMode != ui.ModeAuto {
 		t.Fatalf("unexpected optional check flags: %+v", checkOpts)
+	}
+
+	for _, mode := range []struct {
+		raw  string
+		want ui.Mode
+	}{
+		{"tty", ui.ModeTTY},
+		{"plain", ui.ModePlain},
+		{"none", ui.ModeNone},
+		{" AUTO ", ui.ModeAuto},
+	} {
+		parsed, err := parseCheckFlags([]string{
+			"-c", "check.yaml",
+			"--subs-config", "subs.yaml",
+			"--state", "state.json",
+			"--progress", mode.raw,
+		}, &stderr)
+		if err != nil {
+			t.Fatalf("parseCheckFlags(--progress %q) returned error: %v", mode.raw, err)
+		}
+		if parsed.progressMode != mode.want {
+			t.Fatalf("progressMode(%q) = %q, want %q", mode.raw, parsed.progressMode, mode.want)
+		}
+	}
+
+	if _, err := parseCheckFlags([]string{
+		"-c", "check.yaml",
+		"--subs-config", "subs.yaml",
+		"--state", "state.json",
+		"--progress", "bogus",
+	}, &stderr); err == nil || !strings.Contains(err.Error(), "invalid progress mode") {
+		t.Fatalf("parseCheckFlags(--progress bogus) err = %v, want invalid progress mode", err)
 	}
 
 	buildOpts, err := parseBuildFlags([]string{
@@ -81,6 +114,7 @@ func TestRunHelpAndErrors(t *testing.T) {
 		{name: "check help", args: []string{"check", "--help"}, wantCode: 0},
 		{name: "build help", args: []string{"build", "--help"}, wantCode: 0},
 		{name: "check missing flags", args: []string{"check"}, wantCode: 2, wantErr: "-c/--config is required"},
+		{name: "check invalid progress", args: []string{"check", "-c", "c.yaml", "--subs-config", "s.yaml", "--state", "st.json", "--progress", "bogus"}, wantCode: 2, wantErr: "invalid progress mode"},
 		{name: "build missing flags", args: []string{"build", "--state", "s.json"}, wantCode: 2, wantErr: "-o/--output is required"},
 	}
 	for _, tc := range tests {
@@ -251,5 +285,55 @@ func TestPruneDetours(t *testing.T) {
 	want := []string{"d1", "d2", "d3", "r1"}
 	if !reflect.DeepEqual(tags, want) {
 		t.Fatalf("kept detours = %v, want %v", tags, want)
+	}
+}
+
+func TestRunCheckEmptyProgressModes(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "check.yaml")
+	subsPath := filepath.Join(dir, "subs.yaml")
+	statePath := filepath.Join(dir, "state.json")
+
+	if err := os.WriteFile(cfgPath, []byte("use-last-result: false\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.WriteFile(subsPath, []byte("sub-urls: []\n"), 0o600); err != nil {
+		t.Fatalf("write subs: %v", err)
+	}
+
+	tests := []struct {
+		mode       string
+		wantStderr string
+		wantEmpty  bool
+	}{
+		{mode: "plain", wantStderr: "subscriptions: 0/0 ok, 0 candidates (0 self)"},
+		{mode: "none", wantEmpty: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.mode, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), []string{
+				"check",
+				"-c", cfgPath,
+				"--subs-config", subsPath,
+				"--state", statePath,
+				"--progress", tc.mode,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("check exited %d: stderr=%q", code, stderr.String())
+			}
+			if stdout.String() != "check complete: 0/0 alive (0 self)\n" {
+				t.Fatalf("stdout = %q, want empty check summary", stdout.String())
+			}
+			if tc.wantEmpty && stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want empty", stderr.String())
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
+			}
+			if strings.Contains(stderr.String(), "\r") || strings.Contains(stderr.String(), "\033[") {
+				t.Fatalf("stderr contains control sequences: %q", stderr.String())
+			}
+		})
 	}
 }

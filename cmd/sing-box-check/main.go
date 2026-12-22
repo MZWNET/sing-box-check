@@ -21,6 +21,7 @@ import (
 	"github.com/mzwing/sing-box-check/internal/sandbox"
 	"github.com/mzwing/sing-box-check/internal/singbox"
 	"github.com/mzwing/sing-box-check/internal/state"
+	"github.com/mzwing/sing-box-check/internal/ui"
 )
 
 const usageText = `usage: sing-box-check <command> [flags]
@@ -65,6 +66,7 @@ type checkOptions struct {
 	entryGeoDB       string
 	singBoxBin       string
 	clash2SingBoxBin string
+	progressMode     ui.Mode
 }
 
 type buildOptions struct {
@@ -134,7 +136,10 @@ func handleBuild(args []string, stderr io.Writer) int {
 }
 
 func parseCheckFlags(args []string, stderr io.Writer) (checkOptions, error) {
-	var opts checkOptions
+	var (
+		opts        checkOptions
+		progressRaw string
+	)
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.configPath, "c", "", "checker YAML config path")
@@ -146,6 +151,7 @@ func parseCheckFlags(args []string, stderr io.Writer) (checkOptions, error) {
 	fs.StringVar(&opts.entryGeoDB, "entry-geo-db", "", "optional MMDB path for entry geo lookup")
 	fs.StringVar(&opts.singBoxBin, "sing-box-bin", "sing-box", "sing-box executable path")
 	fs.StringVar(&opts.clash2SingBoxBin, "clash2sing-box-bin", "clash2sing-box", "clash2sing-box executable path")
+	fs.StringVar(&progressRaw, "progress", string(ui.ModeAuto), "progress output mode (auto, tty, plain, none)")
 	if err := fs.Parse(args); err != nil {
 		return checkOptions{}, err
 	}
@@ -161,6 +167,11 @@ func parseCheckFlags(args []string, stderr io.Writer) (checkOptions, error) {
 	if opts.statePath == "" {
 		return checkOptions{}, errors.New("--state is required")
 	}
+	progressMode, err := ui.ParseMode(progressRaw)
+	if err != nil {
+		return checkOptions{}, err
+	}
+	opts.progressMode = progressMode
 	return opts, nil
 }
 
@@ -193,7 +204,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	subURLs, err := config.LoadSubs(opts.subsConfigPath)
+	subCandidates, err := config.LoadSubCandidates(opts.subsConfigPath)
 	if err != nil {
 		return err
 	}
@@ -210,8 +221,11 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		}
 	}
 
+	reporter := ui.NewReporter(stderr, opts.progressMode)
+	defer reporter.Close()
+
 	res, err := ingest.Run(ctx, ingest.Options{
-		SubURLs:          subURLs,
+		SubURLCandidates: subCandidates,
 		SelfClashPaths:   opts.selfClashPaths,
 		SelfSingBoxPaths: opts.selfSingBoxPaths,
 		PreviousState:    prevState,
@@ -219,12 +233,22 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		Clash2SingBoxBin: opts.clash2SingBoxBin,
 		SubFetchTimeout:  cfg.SubFetchTimeout(),
 		SubFetchRetries:  cfg.SubFetchRetries,
+		OnProgress: func(ev ingest.ProgressEvent) {
+			reporter.UpdateIngest(ui.IngestStatus{
+				Phase:      ui.IngestPhase(ev.Phase),
+				SubsDone:   ev.SubsDone,
+				SubsTotal:  ev.SubsTotal,
+				SubsOK:     ev.SubsOK,
+				Candidates: ev.Candidates,
+				SelfCount:  ev.SelfCount,
+			})
+		},
 	})
 	if err != nil {
 		return err
 	}
 	for _, w := range res.Warnings {
-		_, _ = fmt.Fprintf(stderr, "warning: %s\n", w)
+		reporter.Warn(w)
 	}
 
 	if len(res.Candidates) == 0 {
@@ -235,6 +259,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		if err := state.Save(opts.statePath, empty); err != nil {
 			return err
 		}
+		reporter.Close()
 		_, _ = fmt.Fprintln(stdout, "check complete: 0/0 alive (0 self)")
 		return nil
 	}
@@ -247,6 +272,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 			RawJSON: c.RawJSON,
 		}
 	}
+	reporter.StartSandbox(len(res.Candidates))
 	sb, err := sandbox.Start(ctx, sandbox.Options{
 		SingBoxBin:      opts.singBoxBin,
 		Entries:         entries,
@@ -275,6 +301,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 			platforms[norm] = true
 		}
 	}
+	speedEnabled := cfg.SpeedTestURL != ""
 	probeResults := probe.Run(ctx, probeCandidates, probe.Options{
 		Timeout:             cfg.Timeout(),
 		LivenessConcurrency: cfg.LivenessConcurrency,
@@ -291,6 +318,21 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		SSEMaxGap:           cfg.SSEMaxGap(),
 		SSHTarget:           cfg.SSHTarget,
 		Platforms:           platforms,
+		OnProgress: func(ev probe.ProgressEvent) {
+			reporter.UpdateProbe(ui.ProbeStatus{
+				Total:        ev.Total,
+				SelfTotal:    ev.SelfTotal,
+				SpeedEnabled: speedEnabled,
+				AliveDone:    ev.AliveDone,
+				AlivePassed:  ev.AlivePassed,
+				SpeedTotal:   ev.SpeedTotal,
+				SpeedDone:    ev.SpeedDone,
+				SpeedPassed:  ev.SpeedPassed,
+				MediaTotal:   ev.MediaTotal,
+				MediaDone:    ev.MediaDone,
+				Done:         ev.Done,
+			})
+		},
 	})
 	// Avoid clobbering the previous state file with partial results on shutdown.
 	if err := ctx.Err(); err != nil {
@@ -345,6 +387,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	if err := state.Save(opts.statePath, stateFile); err != nil {
 		return err
 	}
+	reporter.Close()
 	_, _ = fmt.Fprintf(stdout, "check complete: %d/%d alive (%d self)\n", len(nodes), len(res.Candidates), selfAlive)
 	return nil
 }
