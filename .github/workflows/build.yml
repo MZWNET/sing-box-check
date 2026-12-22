@@ -45,6 +45,7 @@ jobs:
           cache: true
 
       - name: Build
+        shell: bash
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}

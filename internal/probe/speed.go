@@ -70,13 +70,13 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 	if err != nil {
 		return 0, false, errors.Is(err, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return 0, false, false
 	}
 
-	var reader io.Reader = io.LimitReader(resp.Body, maxBytes)
+	reader := io.LimitReader(resp.Body, maxBytes)
 	if globalLimiter != nil {
 		reader = &rateLimitedReader{
 			ctx:       dlCtx,

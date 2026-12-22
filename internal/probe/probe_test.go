@@ -698,7 +698,7 @@ func TestProbeSSH(t *testing.T) {
 			if err != nil {
 				t.Fatalf("listen: %v", err)
 			}
-			defer ln.Close()
+			defer func() { _ = ln.Close() }()
 
 			var attempt atomic.Int64
 			done := make(chan struct{})

@@ -96,7 +96,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "build":
 		return handleBuild(args[1:], stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown command %q\n%s", args[0], usageText)
+		_, _ = fmt.Fprintf(stderr, "unknown command %q\n%s", args[0], usageText)
 		return 2
 	}
 }
@@ -107,11 +107,11 @@ func handleCheck(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	if err := runCheck(ctx, opts, stdout, stderr); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -123,11 +123,11 @@ func handleBuild(args []string, stderr io.Writer) int {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	if err := runBuild(opts); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -224,7 +224,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		return err
 	}
 	for _, w := range res.Warnings {
-		fmt.Fprintf(stderr, "warning: %s\n", w)
+		_, _ = fmt.Fprintf(stderr, "warning: %s\n", w)
 	}
 
 	if len(res.Candidates) == 0 {
@@ -235,7 +235,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 		if err := state.Save(opts.statePath, empty); err != nil {
 			return err
 		}
-		fmt.Fprintln(stdout, "check complete: 0/0 alive (0 self)")
+		_, _ = fmt.Fprintln(stdout, "check complete: 0/0 alive (0 self)")
 		return nil
 	}
 
@@ -345,7 +345,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	if err := state.Save(opts.statePath, stateFile); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "check complete: %d/%d alive (%d self)\n", len(nodes), len(res.Candidates), selfAlive)
+	_, _ = fmt.Fprintf(stdout, "check complete: %d/%d alive (%d self)\n", len(nodes), len(res.Candidates), selfAlive)
 	return nil
 }
 

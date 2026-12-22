@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -568,8 +569,10 @@ func TestWriteJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat %s: %v", target, err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("mode = %o, want 0600", mode)
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("mode = %o, want 0600", mode)
+		}
 	}
 
 	data, err := os.ReadFile(target)

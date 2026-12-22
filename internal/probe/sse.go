@@ -38,7 +38,7 @@ func probeSSE(ctx context.Context, client *http.Client, rawURL string, duration,
 		}
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return false
