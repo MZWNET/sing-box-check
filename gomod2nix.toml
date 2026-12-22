@@ -1,0 +1,11 @@
+schema = 4
+go = '1.24'
+
+[mod]
+  [mod.'golang.org/x/time']
+    version = 'v0.11.0'
+    hash = 'sha256-ImTej/e5iUHbWPZMA4M2GYbsbiiZQxIrgcnYsc7uD68='
+
+  [mod.'gopkg.in/yaml.v3']
+    version = 'v3.0.1'
+    hash = 'sha256-FqL9TKYJ0XkNwJFnq9j0VvJ5ZUU1RvH/52h/f5bkYAU='

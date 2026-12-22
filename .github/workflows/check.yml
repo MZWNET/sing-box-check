@@ -1,0 +1,104 @@
+name: Check Codebase
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # A custom shell string runs a bare `bash {0}` and only the built-in `bash` shell adds -eo pipefail, so spell it out to make a failing command abort the step
+    shell: devenv shell -- bash -eo pipefail {0}
+
+jobs:
+  check:
+    name: Check Codebase (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Use the devenv cache
+        uses: cachix/cachix-action@v17
+        with:
+          name: devenv
+
+      - name: Install devenv
+        shell: bash
+        run: nix profile add nixpkgs#devenv
+
+      - name: Cache Go
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('go.sum', 'devenv.lock') }}
+          restore-keys: ${{ runner.os }}-go-
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+          git ls-files '*.nix' | xargs alejandra --check
+
+      - name: Check gomod2nix.toml is up to date
+        run: |
+          gomod2nix generate
+          git diff --exit-code gomod2nix.toml
+
+      - name: Check flake
+        run: nix flake check
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint
+        run: golangci-lint run
+
+      - name: Test
+        run: go test -race ./...
+
+  # Nix and devenv do not run on Windows, so this job installs Go itself and leaves formatting to the job above
+  windows:
+    name: Check Codebase (windows-latest)
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...

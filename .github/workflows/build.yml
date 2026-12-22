@@ -1,0 +1,169 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/check.yml
+
+  build:
+    name: Build (${{ matrix.goos }}-${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            goos: darwin
+            goarch: arm64
+          - platform: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - platform: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - platform: windows-latest
+            goos: windows
+            goarch: amd64
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          out="sing-box-check"
+          if [[ "$GOOS" == "windows" ]]; then out="sing-box-check.exe"; fi
+          go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/sing-box-check
+
+      # A tag names a release, and any other build is a preview named after its commit
+      - name: Package
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version=$GITHUB_REF_NAME; else version=${GITHUB_SHA::7}; fi
+          mkdir -p dist package
+          cp README.md LICENSE package/
+          cd package
+          archive=../dist/sing-box-check-$version-${{ matrix.goos }}-${{ matrix.goarch }}
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            cp ../sing-box-check.exe .
+            7z a "$archive.zip" sing-box-check.exe README.md LICENSE
+          else
+            cp ../sing-box-check .
+            tar -czf "$archive.tar.gz" sing-box-check README.md LICENSE
+          fi
+
+      # Uploaded as is, so the download is the archive itself instead of a zip around it
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/*
+          archive: false
+
+  nix-pr:
+    name: Build Nix Package (${{ matrix.system }})
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-latest
+            system: x86_64-linux
+          - platform: ubuntu-24.04-arm
+            system: aarch64-linux
+          - platform: macos-latest
+            system: aarch64-darwin
+
+    runs-on: ${{ matrix.platform }}
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Build
+        run: nix build .#packages.${{ matrix.system }}.default --print-build-logs
+
+  nix:
+    name: Build Nix Package (${{ matrix.system }})
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-latest
+            system: x86_64-linux
+          - platform: ubuntu-24.04-arm
+            system: aarch64-linux
+          - platform: macos-latest
+            system: aarch64-darwin
+
+    runs-on: ${{ matrix.platform }}
+
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Use and populate the firn cache
+        uses: so1ve/firn@v1
+        with:
+          server: https://nix-cache.service.mzwing.eu.org
+
+      - name: Build
+        run: nix build .#packages.${{ matrix.system }}.default --print-build-logs --print-out-paths >> "$FIRN_PATHS_FILE"
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, nix, checks]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      # Without skip-decompress the Windows archive would arrive extracted
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

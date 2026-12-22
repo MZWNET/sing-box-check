@@ -1,0 +1,11 @@
+/sing-box-check
+/dist/
+/result
+/result-*
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+/.direnv/
+*.test
+*.out
+coverage.txt
