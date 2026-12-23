@@ -15,6 +15,10 @@ const (
 )
 
 func probeLiveness(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (bool, int64, int64) {
+	return probeLivenessMode(ctx, client, timeout, urls, true)
+}
+
+func probeLivenessMode(ctx context.Context, client *http.Client, timeout time.Duration, urls []string, measureReused bool) (bool, int64, int64) {
 	deadline := time.Now().Add(timeout + livenessFallbackBuffer)
 	for i, rawURL := range urls {
 		attemptTimeout := timeout
@@ -31,6 +35,9 @@ func probeLiveness(ctx context.Context, client *http.Client, timeout time.Durati
 				return false, 0, 0
 			}
 			continue
+		}
+		if !measureReused {
+			return true, coldMs, 0
 		}
 		reusedMs, reusedOK := measureLivenessGET(ctx, client, min(timeout, livenessReusedTimeout), rawURL)
 		if !reusedOK {

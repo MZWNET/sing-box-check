@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mzwing/sing-box-check/internal/state"
+	"golang.org/x/time/rate"
 )
 
 func directDial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -284,6 +286,83 @@ func TestSpeedQueueNoHeadOfLineBlocking(t *testing.T) {
 	q.done(key3)
 	if idx, key, ok := q.pop(); ok {
 		t.Fatalf("expected closed empty queue, got (%d, %q, true)", idx, key)
+	}
+}
+
+func TestSpeedQueueConcurrentCloseNoDeadlock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	const (
+		workers      = 16
+		subnetItems  = 20
+		emptyKeyBase = subnetItems
+		emptyItems   = 4
+		totalItems   = subnetItems + emptyItems
+		sharedSubnet = "198.51.100.0/24"
+	)
+
+	q := newSpeedQueue(ctx, 2)
+	defer q.stop()
+	for i := range subnetItems {
+		q.push(i, sharedSubnet)
+	}
+	for i := range emptyItems {
+		q.push(emptyKeyBase+i, "")
+	}
+	q.close()
+
+	var (
+		wg          sync.WaitGroup
+		processed   atomic.Int64
+		inFlight    atomic.Int64
+		maxInFlight atomic.Int64
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				_, key, ok := q.pop()
+				if !ok {
+					return
+				}
+				if key == sharedSubnet {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					time.Sleep(time.Millisecond)
+					inFlight.Add(-1)
+				} else {
+					time.Sleep(time.Millisecond)
+				}
+				processed.Add(1)
+				q.done(key)
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("speedQueue workers deadlocked or exceeded 1s deadline")
+	}
+
+	if got := processed.Load(); got != totalItems {
+		t.Fatalf("processed = %d, want %d", got, totalItems)
+	}
+	if got := maxInFlight.Load(); got > 2 {
+		t.Fatalf("max in-flight for %s = %d, want <= 2", sharedSubnet, got)
 	}
 }
 
@@ -886,7 +965,7 @@ func TestDownloadIdleWatchdog(t *testing.T) {
 		defer closeClient(client)
 
 		start := time.Now()
-		speedKBps, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
+		speedKBps, _, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
 		elapsed := time.Since(start)
 		if !ok || timedOut || speedKBps <= 0 {
 			t.Fatalf("downloadOnce() = (%d, %v, %v), want (>0, true, false)", speedKBps, ok, timedOut)
@@ -910,7 +989,7 @@ func TestDownloadIdleWatchdog(t *testing.T) {
 		defer closeClient(client)
 
 		start := time.Now()
-		speedKBps, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
+		speedKBps, _, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, nil)
 		elapsed := time.Since(start)
 		if ok || !timedOut || speedKBps != 0 {
 			t.Fatalf("downloadOnce() = (%d, %v, %v), want (0, false, true)", speedKBps, ok, timedOut)
@@ -919,6 +998,662 @@ func TestDownloadIdleWatchdog(t *testing.T) {
 			t.Fatalf("idle watchdog took %v, expected prompt cancel", elapsed)
 		}
 	})
+}
+
+func TestDownloadHeaderDelayPreservesBodyBudget(t *testing.T) {
+	chunk := bytes.Repeat([]byte("b"), 64*1024)
+
+	t.Run("body receives full timeout after slow headers", func(t *testing.T) {
+		var bodyCompleted atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			for i := range 4 {
+				if i > 0 {
+					select {
+					case <-time.After(80 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			bodyCompleted.Store(true)
+		}))
+		defer srv.Close()
+
+		client := newProbeClient(directDial, 2*time.Second)
+		defer closeClient(client)
+
+		speedKBps, _, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 450*time.Millisecond, 300*time.Millisecond, bytesPerMiB, nil)
+		if !ok || timedOut || speedKBps <= 0 {
+			t.Fatalf("downloadOnce() = (%d, %v, %v), want (>0, true, false)", speedKBps, ok, timedOut)
+		}
+		if !bodyCompleted.Load() {
+			t.Fatal("server body transfer was cut short before completing")
+		}
+	})
+
+	t.Run("header stall still times out", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		client := newProbeClient(directDial, 2*time.Second)
+		defer closeClient(client)
+
+		start := time.Now()
+		speedKBps, _, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 120*time.Millisecond, 100*time.Millisecond, bytesPerMiB, nil)
+		elapsed := time.Since(start)
+		if ok || !timedOut || speedKBps != 0 {
+			t.Fatalf("downloadOnce() = (%d, %v, %v), want (0, false, true)", speedKBps, ok, timedOut)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("header timeout took %v, expected prompt cancel", elapsed)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type trackingBody struct {
+	io.ReadCloser
+	bytesRead atomic.Int64
+	sawEOF    atomic.Bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.bytesRead.Add(int64(n))
+	if errors.Is(err, io.EOF) {
+		b.sawEOF.Store(true)
+	}
+	return n, err
+}
+
+func TestDownloadRateLimiterWaitDoesNotTriggerIdleTimeout(t *testing.T) {
+	payload := bytes.Repeat([]byte("r"), 3*maxRateChunkBytes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	base := newProbeClient(directDial, 2*time.Second)
+	defer closeClient(base)
+
+	var body trackingBody
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := base.Transport.RoundTrip(req)
+			if err != nil {
+				return nil, err
+			}
+			body.ReadCloser = resp.Body
+			resp.Body = &body
+			return resp, nil
+		}),
+	}
+
+	// Chunks 2 and 3 each wait ~250ms at 128 KiB/s, exceeding the 100ms idle timeout before chunk 3 can be read
+	limiter := rate.NewLimiter(rate.Limit(128*bytesPerKiB), maxRateChunkBytes)
+	speedKBps, _, ok, timedOut := downloadOnce(context.Background(), client, srv.URL, 2*time.Second, 100*time.Millisecond, bytesPerMiB, limiter)
+	if !ok || timedOut || speedKBps <= 0 {
+		t.Fatalf("downloadOnce() = (%d, %v, %v), want (>0, true, false)", speedKBps, ok, timedOut)
+	}
+	if !body.sawEOF.Load() || body.bytesRead.Load() != int64(len(payload)) {
+		t.Fatalf("read %d/%d bytes (sawEOF=%v), expected complete transfer despite limiter wait", body.bytesRead.Load(), len(payload), body.sawEOF.Load())
+	}
+}
+
+func TestRateLimitedReaderWaitExceedsDeadlineReturnsZeroBytes(t *testing.T) {
+	limiter := rate.NewLimiter(rate.Limit(1), 16)
+	if !limiter.AllowN(time.Now(), 16) {
+		t.Fatal("failed to drain initial limiter burst")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	r := &rateLimitedReader{
+		ctx:       ctx,
+		body:      bytes.NewReader(bytes.Repeat([]byte("x"), 16)),
+		limiter:   limiter,
+		chunkSize: 16,
+	}
+	n, err := r.Read(make([]byte, 16))
+	if n != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Read() = (%d, %v), want (0, context.DeadlineExceeded)", n, err)
+	}
+}
+
+func TestStreamingStage1ToStage2AndPriorityOrder(t *testing.T) {
+	t.Run("fast alive streams past slow dead stage 1", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), 256*1024)
+		var (
+			fastLiveHits        atomic.Int64
+			slowDeadEntered     atomic.Bool
+			slowDeadFinished    atomic.Bool
+			slowDeadStillActive atomic.Bool
+			slowDeadReadyOnce   sync.Once
+			slowDeadReady       = make(chan struct{})
+			fastMediaOnce       sync.Once
+			fastMediaDone       = make(chan struct{})
+		)
+
+		fastLiveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-slowDeadReady:
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			fastLiveHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer fastLiveSrv.Close()
+
+		slowDeadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slowDeadEntered.Store(true)
+			slowDeadReadyOnce.Do(func() { close(slowDeadReady) })
+			select {
+			case <-fastMediaDone:
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+			slowDeadFinished.Store(true)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer slowDeadSrv.Close()
+
+		speedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		defer speedSrv.Close()
+
+		mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/trace":
+				_, _ = w.Write([]byte("ip=203.0.113.9\nloc=US\n"))
+			case "/geo":
+				_, _ = w.Write([]byte(`{"ip":"203.0.113.9","country_code":"US","asn_organization":"ISP"}`))
+			case "/openai-cookie", "/openai-client":
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer mediaSrv.Close()
+
+		fastLiveAddr := fastLiveSrv.Listener.Addr().String()
+		slowDeadAddr := slowDeadSrv.Listener.Addr().String()
+		slowDeadDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == fastLiveAddr {
+				return directDial(ctx, network, slowDeadAddr)
+			}
+			return directDial(ctx, network, addr)
+		}
+
+		opts := Options{
+			Timeout:             2 * time.Second,
+			DownloadTimeout:     4 * time.Second,
+			LivenessConcurrency: 2,
+			SpeedConcurrency:    1,
+			MediaConcurrency:    1,
+			MinSpeedKBps:        1,
+			DownloadMB:          1,
+			SpeedTestURL:        speedSrv.URL,
+			Platforms:           map[string]bool{"openai": true},
+			OnProgress: func(ev ProgressEvent) {
+				if ev.MediaDone >= 1 {
+					fastMediaOnce.Do(func() {
+						slowDeadStillActive.Store(!slowDeadFinished.Load())
+						close(fastMediaDone)
+					})
+				}
+			},
+		}
+		ep := endpoints{
+			livenessURLs:    []string{fastLiveSrv.URL},
+			cfTraceURLs:     []string{mediaSrv.URL + "/trace"},
+			geoIPURLs:       []string{mediaSrv.URL + "/geo"},
+			openaiCookieURL: mediaSrv.URL + "/openai-cookie",
+			openaiClientURL: mediaSrv.URL + "/openai-client",
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		results := run(ctx, []Candidate{
+			{ID: "fast", ServerHost: "198.51.100.1", Dial: directDial},
+			{ID: "slow-dead", ServerHost: "198.51.100.2", Dial: slowDeadDial},
+		}, opts, ep)
+
+		if !slowDeadEntered.Load() || !slowDeadStillActive.Load() {
+			t.Fatalf("expected fast node to finish Stage 3 while slow-dead remained in Stage 1 (entered=%v stillActive=%v)", slowDeadEntered.Load(), slowDeadStillActive.Load())
+		}
+		if fastLiveHits.Load() != 1 {
+			t.Fatalf("non-self liveness hits with speed enabled = %d, want 1 (skip reused GET)", fastLiveHits.Load())
+		}
+		if !results[0].Alive || results[0].OpenAI != "GPT⁺" || results[0].ReusedRTTMs != 0 {
+			t.Fatalf("fast candidate unexpected result: %+v", results[0])
+		}
+		if results[1].Alive {
+			t.Fatalf("slow-dead candidate unexpected result: %+v", results[1])
+		}
+	})
+
+	t.Run("self and FromLastResult run before cold", func(t *testing.T) {
+		liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer liveSrv.Close()
+
+		var (
+			mu    sync.Mutex
+			order []string
+		)
+		trackDial := func(id string) DialFunc {
+			return func(ctx context.Context, network, addr string) (net.Conn, error) {
+				mu.Lock()
+				order = append(order, id)
+				mu.Unlock()
+				return directDial(ctx, network, addr)
+			}
+		}
+
+		ep := endpoints{livenessURLs: []string{liveSrv.URL}}
+		opts := Options{
+			Timeout:             time.Second,
+			LivenessConcurrency: 1,
+		}
+		run(context.Background(), []Candidate{
+			{ID: "cold1", ServerHost: "198.51.100.1", Dial: trackDial("cold1")},
+			{ID: "cached", FromLastResult: true, ServerHost: "198.51.100.2", Dial: trackDial("cached")},
+			{ID: "cold2", ServerHost: "198.51.100.3", Dial: trackDial("cold2")},
+			{ID: "self", IsSelf: true, ServerHost: "127.0.0.1", Dial: trackDial("self")},
+		}, opts, ep)
+
+		if len(order) < 4 {
+			t.Fatalf("observed %d liveness dials (%v), want >= 4", len(order), order)
+		}
+		var seen []string
+		seenSet := make(map[string]bool)
+		for _, id := range order {
+			if !seenSet[id] {
+				seenSet[id] = true
+				seen = append(seen, id)
+			}
+		}
+		want := []string{"cached", "self", "cold1", "cold2"}
+		if len(seen) != len(want) {
+			t.Fatalf("priority order = %v, want %v", seen, want)
+		}
+		for i := range want {
+			if seen[i] != want[i] {
+				t.Fatalf("priority order = %v, want %v", seen, want)
+			}
+		}
+	})
+}
+
+func TestResolveConcurrencyAutoAndOverrides(t *testing.T) {
+	tests := []struct {
+		name         string
+		total        int
+		nonSelfTotal int
+		opts         Options
+		wantAlive    int
+		wantSpeed    int
+		wantMedia    int
+		wantSubnet   int
+	}{
+		{
+			name:         "zero total",
+			total:        0,
+			nonSelfTotal: 0,
+			opts:         Options{Concurrent: 10, SpeedTestURL: "random"},
+		},
+		{
+			name:         "auto default concurrent 10",
+			total:        100,
+			nonSelfTotal: 100,
+			opts:         Options{Concurrent: 10, SpeedTestURL: "random"},
+			wantAlive:    100,
+			wantSpeed:    10,
+			wantMedia:    37,
+			wantSubnet:   5,
+		},
+		{
+			name:         "auto concurrent 20 scales below ceilings",
+			total:        500,
+			nonSelfTotal: 500,
+			opts:         Options{Concurrent: 20, SpeedTestURL: "random"},
+			wantAlive:    170,
+			wantSpeed:    16,
+			wantMedia:    46,
+			wantSubnet:   8,
+		},
+		{
+			name:         "auto with TotalSpeedLimitMBps",
+			total:        50,
+			nonSelfTotal: 50,
+			opts:         Options{Concurrent: 10, SpeedTestURL: "random", TotalSpeedLimitMBps: 2, MinSpeedKBps: 512},
+			wantAlive:    50,
+			wantSpeed:    4,
+			wantMedia:    37,
+			wantSubnet:   4,
+		},
+		{
+			name:         "self only disables speed workers",
+			total:        3,
+			nonSelfTotal: 0,
+			opts:         Options{Concurrent: 10, SpeedTestURL: "random"},
+			wantAlive:    3,
+			wantSpeed:    0,
+			wantMedia:    3,
+			wantSubnet:   4,
+		},
+		{
+			name:         "explicit overrides",
+			total:        20,
+			nonSelfTotal: 10,
+			opts: Options{
+				Concurrent:          10,
+				LivenessConcurrency: 12,
+				SpeedConcurrency:    3,
+				MediaConcurrency:    8,
+				SubnetConcurrency:   2,
+				SpeedTestURL:        "random",
+			},
+			wantAlive:  12,
+			wantSpeed:  3,
+			wantMedia:  8,
+			wantSubnet: 2,
+		},
+		{
+			name:         "explicit overrides clamped to counts",
+			total:        5,
+			nonSelfTotal: 3,
+			opts: Options{
+				LivenessConcurrency: 99,
+				SpeedConcurrency:    99,
+				MediaConcurrency:    99,
+				SubnetConcurrency:   2,
+				SpeedTestURL:        "random",
+			},
+			wantAlive:  5,
+			wantSpeed:  3,
+			wantMedia:  5,
+			wantSubnet: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alive, speed, media, subnet := ResolveConcurrency(tc.total, tc.nonSelfTotal, tc.opts)
+			if alive != tc.wantAlive || speed != tc.wantSpeed || media != tc.wantMedia || subnet != tc.wantSubnet {
+				t.Fatalf("ResolveConcurrency() = (%d, %d, %d, %d), want (%d, %d, %d, %d)", alive, speed, media, subnet, tc.wantAlive, tc.wantSpeed, tc.wantMedia, tc.wantSubnet)
+			}
+		})
+	}
+
+	t.Run("auto scales monotonically with concurrent", func(t *testing.T) {
+		var prevAlive, prevSpeed, prevMedia, prevSubnet int
+		for i, conc := range []int{4, 10, 50, 100} {
+			alive, speed, media, subnet := ResolveConcurrency(500, 500, Options{Concurrent: conc, SpeedTestURL: "random"})
+			if i > 0 && (alive <= prevAlive || speed <= prevSpeed || media <= prevMedia || subnet <= prevSubnet) {
+				t.Fatalf("concurrent=%d got (%d, %d, %d, %d), want strictly greater than (%d, %d, %d, %d)", conc, alive, speed, media, subnet, prevAlive, prevSpeed, prevMedia, prevSubnet)
+			}
+			prevAlive, prevSpeed, prevMedia, prevSubnet = alive, speed, media, subnet
+		}
+	})
+}
+
+func TestNetGuardShrinkGrowAndStarvationRecheck(t *testing.T) {
+	t.Run("health probe shrinks on 3 failures and grows on 2 successes", func(t *testing.T) {
+		ng := newNetGuard(100, 100, 40, 10, 40, nil)
+		ng.recordHealth(false)
+		ng.recordHealth(false)
+		if ng.degraded.Load() || ng.gateAlive.limit() != 40 || ng.gateSpeed.limit() != 10 || ng.gateMedia.limit() != 96 {
+			t.Fatalf("changed early after 2 failures: degraded=%v alive=%d speed=%d media=%d", ng.degraded.Load(), ng.gateAlive.limit(), ng.gateSpeed.limit(), ng.gateMedia.limit())
+		}
+		ng.recordHealth(false)
+		if !ng.degraded.Load() || ng.gateAlive.limit() != 30 || ng.gateSpeed.limit() != 8 || ng.gateMedia.limit() != 72 {
+			t.Fatalf("unexpected degraded shrink: degraded=%v alive=%d speed=%d media=%d", ng.degraded.Load(), ng.gateAlive.limit(), ng.gateSpeed.limit(), ng.gateMedia.limit())
+		}
+		ng.recordHealth(true)
+		if !ng.degraded.Load() || ng.gateAlive.limit() != 30 {
+			t.Fatalf("recovered early after 1 success: degraded=%v alive=%d", ng.degraded.Load(), ng.gateAlive.limit())
+		}
+		ng.recordHealth(true)
+		if ng.degraded.Load() || ng.gateAlive.limit() != 36 || ng.gateSpeed.limit() != 9 || ng.gateMedia.limit() != 86 {
+			t.Fatalf("unexpected recovery grow: degraded=%v alive=%d speed=%d media=%d", ng.degraded.Load(), ng.gateAlive.limit(), ng.gateSpeed.limit(), ng.gateMedia.limit())
+		}
+	})
+
+	t.Run("starvation feedback shrinks speed gate, retries once, and grows on passes", func(t *testing.T) {
+		ng := newNetGuard(16, 16, 16, 4, 16, nil)
+		if ng.recordSpeedOutcome(false, 0) {
+			t.Fatal("zero-byte failure should not trigger retry")
+		}
+		for range 2 {
+			if ng.recordSpeedOutcome(false, 1024) {
+				t.Fatal("should not shrink before 3 consecutive starved failures")
+			}
+		}
+		if ng.gateSpeed.limit() != 4 {
+			t.Fatalf("speed gate limit = %d, want 4", ng.gateSpeed.limit())
+		}
+		if !ng.recordSpeedOutcome(false, 1024) || ng.gateSpeed.limit() != 3 {
+			t.Fatalf("3rd starved failure should shrink to 3 and request retry (got limit=%d)", ng.gateSpeed.limit())
+		}
+		for range 2 {
+			_ = ng.recordSpeedOutcome(false, 1024)
+		}
+		if !ng.recordSpeedOutcome(false, 1024) || ng.gateSpeed.limit() != 2 {
+			t.Fatalf("6th starved failure should shrink to floor 2 and request retry (got limit=%d)", ng.gateSpeed.limit())
+		}
+		for range 3 {
+			if ng.recordSpeedOutcome(false, 1024) {
+				t.Fatal("should not request retry once speed gate is at floor")
+			}
+		}
+		for range 3 {
+			ng.recordSpeedOutcome(true, 1024)
+		}
+		if ng.gateSpeed.limit() != 3 {
+			t.Fatalf("3 passes should grow speed gate to 3, got %d", ng.gateSpeed.limit())
+		}
+		for range 3 {
+			ng.recordSpeedOutcome(true, 1024)
+		}
+		if ng.gateSpeed.limit() != 4 {
+			t.Fatalf("6 passes should grow speed gate back to 4, got %d", ng.gateSpeed.limit())
+		}
+	})
+
+	t.Run("background probe auto-disables when initial probe fails", func(t *testing.T) {
+		var calls atomic.Int64
+		called := make(chan struct{})
+		ng := newNetGuard(10, 10, 10, 4, 10, func(context.Context) bool {
+			if calls.Add(1) == 1 {
+				close(called)
+			}
+			return false
+		})
+		ng.probeInterval = 10 * time.Millisecond
+		stop := ng.start(context.Background())
+		<-called
+		time.Sleep(40 * time.Millisecond)
+		stop()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("health probe calls = %d, want 1 after initial failure", got)
+		}
+	})
+
+	t.Run("adaptiveGate preserves FIFO across context cancellation", func(t *testing.T) {
+		g := newAdaptiveGate(1, 1)
+		release1, err := g.acquire(context.Background())
+		if err != nil {
+			t.Fatalf("acquire 1 failed: %v", err)
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		doneA := make(chan error, 1)
+		go func() {
+			_, errA := g.acquire(ctxA)
+			doneA <- errA
+		}()
+
+		doneB := make(chan error, 1)
+		go func() {
+			releaseB, errB := g.acquire(context.Background())
+			if errB == nil {
+				releaseB()
+			}
+			doneB <- errB
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		cancelA()
+		if errA := <-doneA; !errors.Is(errA, context.Canceled) {
+			t.Fatalf("waiter A err = %v, want context.Canceled", errA)
+		}
+		release1()
+		select {
+		case errB := <-doneB:
+			if errB != nil {
+				t.Fatalf("waiter B err = %v, want nil", errB)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("waiter B deadlocked after waiter A canceled")
+		}
+	})
+}
+
+func waitForGateWaiters(t *testing.T, gate *adaptiveGate, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for gate.waiterCount() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("gate waiters = %d, want %d within 1s", gate.waiterCount(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDoGETWithTimeoutWaitsOnGateBeforeStartingTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client := newProbeClient(directDial, time.Second)
+	defer closeClient(client)
+
+	gate := newAdaptiveGate(1, 1)
+	release, err := gate.acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire gate failed: %v", err)
+	}
+
+	type outcome struct {
+		status int
+		body   string
+		err    error
+	}
+	resCh := make(chan outcome, 1)
+	ctx, cancel := context.WithCancel(withRequestGate(context.Background(), gate))
+	defer cancel()
+	go func() {
+		status, _, body, reqErr := doGETWithTimeout(ctx, client, 80*time.Millisecond, srv.URL, nil, defaultBodyLimit)
+		resCh <- outcome{status: status, body: string(body), err: reqErr}
+	}()
+
+	waitForGateWaiters(t, gate, 1)
+	// Hold the gate past the 80ms per-request timeout so queue time exceeds timeout
+	time.Sleep(150 * time.Millisecond)
+	release()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil || res.status != http.StatusOK || res.body != "ok" {
+			t.Fatalf("doGETWithTimeout() = (%d, %q, %v), want (200, \"ok\", nil)", res.status, res.body, res.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("doGETWithTimeout did not finish after gate release")
+	}
+}
+
+func TestFetchGeoIPFallbackSurvivesGateWait(t *testing.T) {
+	var firstHits, secondHits atomic.Int64
+	firstSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer firstSrv.Close()
+
+	secondSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		_, _ = w.Write([]byte(`{"ip":"203.0.113.42","country_code":"JP","asn_organization":"Example ISP"}`))
+	}))
+	defer secondSrv.Close()
+
+	client := newProbeClient(directDial, time.Second)
+	defer closeClient(client)
+
+	gate := newAdaptiveGate(1, 1)
+	release, err := gate.acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire gate failed: %v", err)
+	}
+
+	type outcome struct {
+		res  geoResult
+		isCF bool
+		ok   bool
+	}
+	resCh := make(chan outcome, 1)
+	ctx, cancel := context.WithCancel(withRequestGate(context.Background(), gate))
+	defer cancel()
+	go func() {
+		res, isCF, ok := fetchGeoIP(ctx, client, 500*time.Millisecond, []string{firstSrv.URL, secondSrv.URL})
+		resCh <- outcome{res: res, isCF: isCF, ok: ok}
+	}()
+
+	waitForGateWaiters(t, gate, 1)
+	time.Sleep(geoFallbackBuffer + 50*time.Millisecond)
+	release()
+
+	select {
+	case got := <-resCh:
+		if !got.ok || got.isCF || got.res.exitIP != "203.0.113.42" || got.res.exitCountry != "JP" {
+			t.Fatalf("fetchGeoIP() = (%+v, isCF=%v, ok=%v), want JP non-CF 203.0.113.42", got.res, got.isCF, got.ok)
+		}
+		if firstHits.Load() != 1 || secondHits.Load() != 1 {
+			t.Fatalf("hits = (%d, %d), want (1, 1)", firstHits.Load(), secondHits.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetchGeoIP did not finish after gate release")
+	}
 }
 
 func TestStreamingPipelineAndProgress(t *testing.T) {

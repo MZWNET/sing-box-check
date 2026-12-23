@@ -472,8 +472,21 @@ func TestDedupePriorityAndTagUniqueness(t *testing.T) {
 
 func TestFetchSubscriptionRetriesAndUARotation(t *testing.T) {
 	noWait := func(int) time.Duration { return 0 }
-	if retryDelay(1) != time.Second || retryDelay(2) != 2*time.Second || retryDelay(3) != 4*time.Second || retryDelay(4) != 5*time.Second {
-		t.Fatalf("unexpected retryDelay progression: %v %v %v %v", retryDelay(1), retryDelay(2), retryDelay(3), retryDelay(4))
+	if retryDelay(-1) != 0 || retryDelay(0) != 0 || retryDelay(1) != 500*time.Millisecond || retryDelay(2) != time.Second || retryDelay(3) != 2*time.Second || retryDelay(4) != 3*time.Second || retryDelay(5) != 3*time.Second {
+		t.Fatalf("unexpected retryDelay progression: %v %v %v %v %v %v %v", retryDelay(-1), retryDelay(0), retryDelay(1), retryDelay(2), retryDelay(3), retryDelay(4), retryDelay(5))
+	}
+	for _, tc := range []struct {
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{0, 5 * time.Second},
+		{2 * time.Second, 2 * time.Second},
+		{15 * time.Second, 5 * time.Second},
+	} {
+		tr := newDirectClient(tc.timeout).Transport.(*http.Transport)
+		if tr.TLSHandshakeTimeout != tc.want {
+			t.Fatalf("newDirectClient(%v) TLSHandshakeTimeout = %v, want %v", tc.timeout, tr.TLSHandshakeTimeout, tc.want)
+		}
 	}
 
 	ghUAs := userAgentsForURL("https://raw.githubusercontent.com/org/repo/main/sub.yaml")
@@ -597,6 +610,54 @@ func TestFetchSubscriptionRetriesAndUARotation(t *testing.T) {
 	if len(res.Candidates) != 1 || res.Candidates[0].BaseTag != "azure-naive" {
 		t.Errorf("unexpected candidates: %+v", res.Candidates)
 	}
+
+	t.Run("transport retries capped at one", func(t *testing.T) {
+		var hits atomic.Int32
+		rtClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return nil, errors.New("dial tcp: i/o timeout")
+			}),
+		}
+		if _, _, err := fetchURL(context.Background(), rtClient, "https://sub.example.com/sub?token=secret", 3, noWait); err == nil {
+			t.Fatal("expected transport error")
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("transport failure hits = %d, want 2 (1 initial + 1 retry)", hits.Load())
+		}
+
+		hits.Store(0)
+		if _, _, err := fetchURL(context.Background(), rtClient, "https://sub.example.com/sub?token=secret", 0, noWait); err == nil {
+			t.Fatal("expected transport error with retries=0")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("transport failure hits with retries=0 = %d, want 1", hits.Load())
+		}
+
+		hits.Store(0)
+		mixedClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				switch hits.Add(1) {
+				case 1:
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+				default:
+					return nil, errors.New("dial tcp: connection refused")
+				}
+			}),
+		}
+		if _, _, err := fetchURL(context.Background(), mixedClient, "https://sub.example.com/sub?token=secret", 3, noWait); err == nil {
+			t.Fatal("expected transport error after 503")
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("503 followed by transport failures hits = %d, want 3", hits.Load())
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestRunConcurrentFetchDeterministicOrderAndProgress(t *testing.T) {
@@ -763,5 +824,87 @@ func TestRunPreviousStateRawDetourFallback(t *testing.T) {
 	}
 	if len(res.DetourOutbounds) != 1 || !strings.Contains(string(res.DetourOutbounds[0]), `"stls-cached"`) {
 		t.Fatalf("unexpected detour outbounds: %s", res.DetourOutbounds)
+	}
+}
+
+func TestDedupeSetsFromLastResult(t *testing.T) {
+	items := []rankedCandidate{
+		{
+			rank: rankCachedSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "shared-cached-first",
+				RawJSON: json.RawMessage(`{"tag":"shared-cached-first","type":"vless","server":"1.1.1.1","server_port":443,"uuid":"u1"}`),
+			},
+		},
+		{
+			rank: rankFreshSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "shared-fresh-wins",
+				RawJSON: json.RawMessage(`{"tag":"shared-fresh-wins","type":"vless","server":"1.1.1.1","server_port":443,"uuid":"u1"}`),
+			},
+		},
+		{
+			rank: rankFreshSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "reverse-fresh-wins",
+				RawJSON: json.RawMessage(`{"tag":"reverse-fresh-wins","type":"vless","server":"2.2.2.2","server_port":443,"uuid":"u2"}`),
+			},
+		},
+		{
+			rank: rankCachedSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "reverse-cached-second",
+				RawJSON: json.RawMessage(`{"tag":"reverse-cached-second","type":"vless","server":"2.2.2.2","server_port":443,"uuid":"u2"}`),
+			},
+		},
+		{
+			rank: rankCachedSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "cached-only",
+				RawJSON: json.RawMessage(`{"tag":"cached-only","type":"trojan","server":"3.3.3.3","server_port":443,"password":"p3"}`),
+			},
+		},
+		{
+			rank: rankFreshSub,
+			candidate: Candidate{
+				Origin:  state.OriginSubscription,
+				Kind:    state.KindOutbound,
+				BaseTag: "brand-new",
+				RawJSON: json.RawMessage(`{"tag":"brand-new","type":"trojan","server":"4.4.4.4","server_port":443,"password":"p4"}`),
+			},
+		},
+	}
+
+	got, _, err := dedupeAndPrune(items, nil)
+	if err != nil {
+		t.Fatalf("dedupeAndPrune() error: %v", err)
+	}
+	want := map[string]bool{
+		"shared-fresh-wins":  true,
+		"reverse-fresh-wins": true,
+		"cached-only":        true,
+		"brand-new":          false,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d candidates, want %d: %+v", len(got), len(want), got)
+	}
+	for _, c := range got {
+		wantFromLast, ok := want[c.BaseTag]
+		if !ok {
+			t.Fatalf("unexpected candidate %q", c.BaseTag)
+		}
+		if c.FromLastResult != wantFromLast {
+			t.Errorf("%s FromLastResult = %v, want %v", c.BaseTag, c.FromLastResult, wantFromLast)
+		}
 	}
 }

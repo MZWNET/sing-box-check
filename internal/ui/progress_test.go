@@ -394,3 +394,46 @@ func TestConcurrentUpdatesAndClose(t *testing.T) {
 		t.Fatalf("writes occurred after Close: len went from %d to %d", lenAfterClose, buf.Len())
 	}
 }
+
+func TestETACountsDownWhenPercentStalls(t *testing.T) {
+	var buf trackingBuffer
+	clk := newFakeClock(time.Unix(1000, 0))
+	r := newReporterWithClock(&buf, ModeTTY, clk.Now, nil)
+	defer r.Close()
+
+	clk.Advance(2 * time.Second)
+	eta, ok := r.updateETALocked(50, 2*time.Second, clk.Now())
+	if !ok || eta != 2*time.Second {
+		t.Fatalf("initial ETA = (%v, %v), want (2s, true)", eta, ok)
+	}
+
+	clk.Advance(400 * time.Millisecond)
+	eta, ok = r.updateETALocked(50, 2400*time.Millisecond, clk.Now())
+	if !ok || eta != 2*time.Second {
+		t.Fatalf("ETA before 500ms = (%v, %v), want (2s, true)", eta, ok)
+	}
+
+	clk.Advance(100 * time.Millisecond)
+	eta, ok = r.updateETALocked(50, 2500*time.Millisecond, clk.Now())
+	if !ok || eta != 1500*time.Millisecond {
+		t.Fatalf("ETA at 500ms stall = (%v, %v), want (1.5s, true)", eta, ok)
+	}
+
+	clk.Advance(600 * time.Millisecond)
+	eta, ok = r.updateETALocked(40, 3100*time.Millisecond, clk.Now())
+	if !ok || eta != 900*time.Millisecond {
+		t.Fatalf("ETA on lower pct stall = (%v, %v), want (900ms, true)", eta, ok)
+	}
+
+	clk.Advance(2 * time.Second)
+	eta, ok = r.updateETALocked(50, 5100*time.Millisecond, clk.Now())
+	if !ok || eta != 0 {
+		t.Fatalf("ETA past remaining estimate = (%v, %v), want (0s, true)", eta, ok)
+	}
+
+	clk.Advance(900 * time.Millisecond)
+	eta, ok = r.updateETALocked(60, 6*time.Second, clk.Now())
+	if !ok || eta != time.Second {
+		t.Fatalf("ETA after pct advance = (%v, %v), want (1s, true)", eta, ok)
+	}
+}

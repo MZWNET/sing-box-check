@@ -337,3 +337,46 @@ func TestRunCheckEmptyProgressModes(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCheckAutoConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "check.yaml")
+	subsPath := filepath.Join(dir, "subs.yaml")
+	statePath := filepath.Join(dir, "state.json")
+
+	cfgYAML := `use-last-result: false
+concurrent: 10
+liveness-concurrency: 0
+speed-concurrency: 0
+media-concurrency: 0
+subnet-concurrency: 0
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.WriteFile(subsPath, []byte("sub-urls: []\n"), 0o600); err != nil {
+		t.Fatalf("write subs: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"check",
+		"-c", cfgPath,
+		"--subs-config", subsPath,
+		"--state", statePath,
+		"--progress", "none",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("check exited %d: stderr=%q", code, stderr.String())
+	}
+	if stdout.String() != "check complete: 0/0 alive (0 self)\n" {
+		t.Fatalf("stdout = %q, want empty check summary", stdout.String())
+	}
+	st, err := state.Load(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if len(st.Nodes) != 0 {
+		t.Fatalf("saved nodes = %d, want 0", len(st.Nodes))
+	}
+}

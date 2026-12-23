@@ -90,27 +90,25 @@ func probeGeo(ctx context.Context, client *http.Client, timeout time.Duration, e
 	return res
 }
 
-func geoAttemptTimeout(attempt int, timeout time.Duration, deadline time.Time) (time.Duration, bool) {
+func geoAttemptTimeout(attempt int, timeout, remainingBudget time.Duration) (time.Duration, bool) {
 	if attempt == 0 {
 		return timeout, true
 	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
+	if remainingBudget <= 0 {
 		return 0, false
 	}
-	return min(timeout, geoFallbackTimeout, remaining), true
+	return min(timeout, geoFallbackTimeout, remainingBudget), true
 }
 
 func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (string, string, bool) {
-	deadline := time.Now().Add(min(timeout*2, timeout+geoFallbackBuffer))
+	remainingBudget := min(timeout*2, timeout+geoFallbackBuffer)
 	for i, rawURL := range urls {
-		attemptTimeout, ok := geoAttemptTimeout(i, timeout, deadline)
+		attemptTimeout, ok := geoAttemptTimeout(i, timeout, remainingBudget)
 		if !ok {
 			break
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		status, _, body, err := doGET(reqCtx, client, rawURL, nil, geoBodyLimit)
-		cancel()
+		status, _, body, netElapsed, err := doGETTimed(ctx, client, attemptTimeout, rawURL, nil, geoBodyLimit)
+		remainingBudget -= netElapsed
 		if err != nil || status != http.StatusOK {
 			if ctx.Err() != nil {
 				return "", "", false
@@ -143,15 +141,14 @@ func parseCFTrace(body string) (string, string) {
 }
 
 func fetchGeoIP(ctx context.Context, client *http.Client, timeout time.Duration, urls []string) (geoResult, bool, bool) {
-	deadline := time.Now().Add(min(timeout*2, timeout+geoFallbackBuffer))
+	remainingBudget := min(timeout*2, timeout+geoFallbackBuffer)
 	for i, rawURL := range urls {
-		attemptTimeout, ok := geoAttemptTimeout(i, timeout, deadline)
+		attemptTimeout, ok := geoAttemptTimeout(i, timeout, remainingBudget)
 		if !ok {
 			break
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		status, _, body, err := doGET(reqCtx, client, rawURL, nil, geoBodyLimit)
-		cancel()
+		status, _, body, netElapsed, err := doGETTimed(ctx, client, attemptTimeout, rawURL, nil, geoBodyLimit)
+		remainingBudget -= netElapsed
 		if err != nil || status != http.StatusOK {
 			if ctx.Err() != nil {
 				return geoResult{}, false, false

@@ -27,11 +27,16 @@ func dedupeAndPrune(items []rankedCandidate, rawDetours []json.RawMessage) ([]Ca
 	indexByFP := make(map[string]int, len(items))
 
 	for _, item := range items {
+		if item.rank == rankCachedSub {
+			item.candidate.FromLastResult = true
+		}
 		fp := fingerprintCandidate(item.candidate)
 		if idx, exists := indexByFP[fp]; exists {
+			seenCached := winners[idx].candidate.FromLastResult || item.candidate.FromLastResult
 			if item.rank > winners[idx].rank {
 				winners[idx] = item
 			}
+			winners[idx].candidate.FromLastResult = seenCached
 			continue
 		}
 		indexByFP[fp] = len(winners)

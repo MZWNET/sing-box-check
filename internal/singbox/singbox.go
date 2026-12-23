@@ -4,7 +4,9 @@ package singbox
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -67,18 +69,21 @@ func PruneDetours(rawDetours []json.RawMessage, initialNeeded map[string]bool) [
 	return kept
 }
 
+// DefaultNaiveStreamReceiveWindow bounds naive per-stream receive buffers during concurrent probes
+const DefaultNaiveStreamReceiveWindow = 8 << 20
+
 // PinLegacyVMessTCP forces network="tcp" on alter_id > 0 VMess outbounds because legacy VMess drops non-DNS UDP.
 func PinLegacyVMessTCP(raw json.RawMessage) (json.RawMessage, bool, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return raw, false, fmt.Errorf("decode json object: %w", err)
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return raw, false, err
 	}
 	typ, err := optionalString(obj, "type")
 	if err != nil || !strings.EqualFold(typ, "vmess") {
 		return raw, false, err
 	}
 	rawAlterID, exists := obj["alter_id"]
-	if !exists || bytes.Equal(bytes.TrimSpace(rawAlterID), []byte("null")) {
+	if !exists || isJSONNull(rawAlterID) {
 		return raw, false, nil
 	}
 	var alterID float64
@@ -96,9 +101,45 @@ func PinLegacyVMessTCP(raw json.RawMessage) (json.RawMessage, bool, error) {
 	return json.RawMessage(out), true, nil
 }
 
+// CapNaiveStreamWindow sets stream_receive_window to DefaultNaiveStreamReceiveWindow on naive outbounds when absent or null
+func CapNaiveStreamWindow(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return raw, false, err
+	}
+	typ, err := optionalString(obj, "type")
+	if err != nil || !strings.EqualFold(typ, "naive") {
+		return raw, false, err
+	}
+	if existing, exists := obj["stream_receive_window"]; exists && !isJSONNull(existing) {
+		return raw, false, nil
+	}
+	obj["stream_receive_window"] = json.RawMessage(strconv.Itoa(DefaultNaiveStreamReceiveWindow))
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw, false, fmt.Errorf("marshal outbound: %w", err)
+	}
+	return json.RawMessage(out), true, nil
+}
+
+func decodeJSONObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode json object: %w", err)
+	}
+	if obj == nil {
+		return nil, errors.New("decode json object: expected object, got null")
+	}
+	return obj, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 func optionalString(obj map[string]json.RawMessage, key string) (string, error) {
 	raw, exists := obj[key]
-	if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !exists || isJSONNull(raw) {
 		return "", nil
 	}
 	var value string

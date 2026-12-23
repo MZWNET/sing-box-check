@@ -225,14 +225,15 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	defer reporter.Close()
 
 	res, err := ingest.Run(ctx, ingest.Options{
-		SubURLCandidates: subCandidates,
-		SelfClashPaths:   opts.selfClashPaths,
-		SelfSingBoxPaths: opts.selfSingBoxPaths,
-		PreviousState:    prevState,
-		EntryGeoDB:       opts.entryGeoDB,
-		Clash2SingBoxBin: opts.clash2SingBoxBin,
-		SubFetchTimeout:  cfg.SubFetchTimeout(),
-		SubFetchRetries:  cfg.SubFetchRetries,
+		SubURLCandidates:    subCandidates,
+		SubFetchConcurrency: min(cfg.Concurrent, 16),
+		SelfClashPaths:      opts.selfClashPaths,
+		SelfSingBoxPaths:    opts.selfSingBoxPaths,
+		PreviousState:       prevState,
+		EntryGeoDB:          opts.entryGeoDB,
+		Clash2SingBoxBin:    opts.clash2SingBoxBin,
+		SubFetchTimeout:     cfg.SubFetchTimeout(),
+		SubFetchRetries:     cfg.SubFetchRetries,
 		OnProgress: func(ev ingest.ProgressEvent) {
 			reporter.UpdateIngest(ui.IngestStatus{
 				Phase:      ui.IngestPhase(ev.Phase),
@@ -288,10 +289,11 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	probeCandidates := make([]probe.Candidate, len(res.Candidates))
 	for i, c := range res.Candidates {
 		probeCandidates[i] = probe.Candidate{
-			ID:         c.BaseTag,
-			IsSelf:     c.IsSelf,
-			ServerHost: c.ServerHost,
-			Dial:       sb.DialerFor(i),
+			ID:             c.BaseTag,
+			IsSelf:         c.IsSelf,
+			FromLastResult: c.FromLastResult,
+			ServerHost:     c.ServerHost,
+			Dial:           sb.DialerFor(i),
 		}
 	}
 
@@ -304,6 +306,7 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	speedEnabled := cfg.SpeedTestURL != ""
 	probeResults := probe.Run(ctx, probeCandidates, probe.Options{
 		Timeout:             cfg.Timeout(),
+		Concurrent:          cfg.Concurrent,
 		LivenessConcurrency: cfg.LivenessConcurrency,
 		SpeedConcurrency:    cfg.SpeedConcurrency,
 		MediaConcurrency:    cfg.MediaConcurrency,

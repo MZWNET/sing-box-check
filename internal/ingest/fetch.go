@@ -13,9 +13,19 @@ import (
 )
 
 const (
-	maxSubBytes = 32 << 20
-	acceptAny   = "*/*"
-	browserUA   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+	maxSubBytes    = 32 << 20
+	maxDialTimeout = 5 * time.Second
+	acceptAny      = "*/*"
+	browserUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+type fetchFailure uint8
+
+const (
+	fetchFailureNone fetchFailure = iota
+	fetchFailurePermanent
+	fetchFailureTransport
+	fetchFailureResponse
 )
 
 var (
@@ -31,6 +41,10 @@ var (
 )
 
 func newDirectClient(timeout time.Duration) *http.Client {
+	dialTimeout := maxDialTimeout
+	if timeout > 0 {
+		dialTimeout = min(timeout, maxDialTimeout)
+	}
 	return &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -48,10 +62,10 @@ func newDirectClient(timeout time.Duration) *http.Client {
 		Transport: &http.Transport{
 			Proxy: nil,
 			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
+				Timeout:   dialTimeout,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
+			TLSHandshakeTimeout:   dialTimeout,
 			ResponseHeaderTimeout: timeout,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   4,
@@ -79,14 +93,13 @@ func userAgentsForURL(rawURL string) []string {
 }
 
 func retryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
 	if attempt >= 4 {
-		return 5 * time.Second
+		return 3 * time.Second
 	}
-	d := time.Duration(1<<(attempt-1)) * time.Second
-	if d > 5*time.Second {
-		return 5 * time.Second
-	}
-	return d
+	return (500 * time.Millisecond) << (attempt - 1)
 }
 
 func isRetryableStatus(code int) bool {
@@ -126,6 +139,8 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries i
 		backoff = retryDelay
 	}
 	uas := userAgentsForURL(rawURL)
+	maxTransportRetries := min(retries, 1)
+	transportRetries := 0
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
@@ -139,10 +154,20 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries i
 		}
 
 		ua := uas[attempt%len(uas)]
-		body, retryable, err := fetchOnce(ctx, client, rawURL, ua)
+		body, failure, err := fetchOnce(ctx, client, rawURL, ua)
 		if err != nil {
 			lastErr = err
-			if !retryable || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, parsedPayload{}, lastErr
+			}
+			switch failure {
+			case fetchFailureTransport:
+				if transportRetries >= maxTransportRetries {
+					return nil, parsedPayload{}, lastErr
+				}
+				transportRetries++
+			case fetchFailureResponse:
+			default:
 				return nil, parsedPayload{}, lastErr
 			}
 			continue
@@ -162,35 +187,42 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries i
 	return nil, parsedPayload{}, lastErr
 }
 
-func fetchOnce(ctx context.Context, client *http.Client, rawURL, userAgent string) ([]byte, bool, error) {
+func fetchOnce(ctx context.Context, client *http.Client, rawURL, userAgent string) ([]byte, fetchFailure, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, false, fmt.Errorf("build request for %s: %w", redactURL(rawURL), unwrapURLErr(err))
+		return nil, fetchFailurePermanent, fmt.Errorf("build request for %s: %w", redactURL(rawURL), unwrapURLErr(err))
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", acceptAny)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		retryable := !errors.Is(err, errRedirectRejected)
-		return nil, retryable, fmt.Errorf("fetch %s: %w", redactURL(rawURL), unwrapURLErr(err))
+		failure := fetchFailureTransport
+		if errors.Is(err, errRedirectRejected) {
+			failure = fetchFailurePermanent
+		}
+		return nil, failure, fmt.Errorf("fetch %s: %w", redactURL(rawURL), unwrapURLErr(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, isRetryableStatus(resp.StatusCode), fmt.Errorf("fetch %s: HTTP %d", redactURL(rawURL), resp.StatusCode)
+		failure := fetchFailurePermanent
+		if isRetryableStatus(resp.StatusCode) {
+			failure = fetchFailureResponse
+		}
+		return nil, failure, fmt.Errorf("fetch %s: HTTP %d", redactURL(rawURL), resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubBytes+1))
 	if err != nil {
-		return nil, true, fmt.Errorf("read %s: %w", redactURL(rawURL), unwrapURLErr(err))
+		return nil, fetchFailureResponse, fmt.Errorf("read %s: %w", redactURL(rawURL), unwrapURLErr(err))
 	}
 	if len(body) > maxSubBytes {
-		return nil, false, errors.New("subscription response exceeds 32 MiB limit")
+		return nil, fetchFailurePermanent, errors.New("subscription response exceeds 32 MiB limit")
 	}
-	return body, false, nil
+	return body, fetchFailureNone, nil
 }
 
 // unwrapURLErr removes *url.Error so secret subscription query parameters never reach errors or warnings.

@@ -126,10 +126,7 @@ func probeIPRisk(ctx context.Context, client *http.Client, timeout time.Duration
 }
 
 func fetchIPPureRisk(ctx context.Context, client *http.Client, timeout time.Duration, rawURL, expectedIP string) (int, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	status, _, body, err := doGET(reqCtx, client, rawURL, nil, geoBodyLimit)
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, rawURL, nil, geoBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return -1, false
 	}
@@ -151,10 +148,7 @@ func fetchIPPureRisk(ctx context.Context, client *http.Client, timeout time.Dura
 }
 
 func fetchScamalyticsRisk(ctx context.Context, client *http.Client, timeout time.Duration, targetURL string) (int, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	status, _, body, err := doGET(reqCtx, client, targetURL, nil, defaultBodyLimit)
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, targetURL, nil, defaultBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return -1, false
 	}

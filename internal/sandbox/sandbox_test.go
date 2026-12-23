@@ -12,16 +12,34 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mzwing/sing-box-check/internal/singbox"
 	"github.com/mzwing/sing-box-check/internal/state"
 )
 
 func TestBuildConfig(t *testing.T) {
+	naiveDefaultRaw := json.RawMessage(`{"tag":"naive-default","type":"naive","server":"3.3.3.3","server_port":443}`)
+	origNaiveDefault := string(naiveDefaultRaw)
 	raw, err := buildConfig(Options{
 		Entries: []Entry{
 			{
 				Kind:    state.KindOutbound,
 				Tag:     "legacy-vmess",
 				RawJSON: json.RawMessage(`{"tag":"legacy-vmess","type":"vmess","server":"1.1.1.1","server_port":443,"alter_id":16}`),
+			},
+			{
+				Kind:    state.KindOutbound,
+				Tag:     "naive-default",
+				RawJSON: naiveDefaultRaw,
+			},
+			{
+				Kind:    state.KindOutbound,
+				Tag:     "naive-null",
+				RawJSON: json.RawMessage(`{"tag":"naive-null","type":"NAIVE","server":"4.4.4.4","server_port":443,"stream_receive_window":null}`),
+			},
+			{
+				Kind:    state.KindOutbound,
+				Tag:     "naive-explicit",
+				RawJSON: json.RawMessage(`{"tag":"naive-explicit","type":"naive","server":"5.5.5.5","server_port":443,"stream_receive_window":1048576}`),
 			},
 			{
 				Kind:    state.KindEndpoint,
@@ -32,6 +50,7 @@ func TestBuildConfig(t *testing.T) {
 		DetourOutbounds: []json.RawMessage{
 			json.RawMessage(`{"tag":"stls-1","type":"shadowtls"}`),
 			json.RawMessage(`{"tag":"legacy-detour","type":"vmess","server":"2.2.2.2","server_port":443,"alter_id":8}`),
+			json.RawMessage(`{"tag":"naive-detour","type":"naive","server":"6.6.6.6","server_port":443}`),
 		},
 	}, 12345, "secretpw")
 	if err != nil {
@@ -55,23 +74,36 @@ func TestBuildConfig(t *testing.T) {
 	if len(doc.DNS.Servers) != 1 || doc.DNS.Servers[0].Tag != "local" {
 		t.Errorf("unexpected dns servers: %+v", doc.DNS.Servers)
 	}
-	if len(doc.Inbounds) != 1 || doc.Inbounds[0].Listen != "127.0.0.1" || doc.Inbounds[0].ListenPort != 12345 || len(doc.Inbounds[0].Users) != 2 {
+	if len(doc.Inbounds) != 1 || doc.Inbounds[0].Listen != "127.0.0.1" || doc.Inbounds[0].ListenPort != 12345 || len(doc.Inbounds[0].Users) != 5 {
 		t.Errorf("unexpected inbounds: %+v", doc.Inbounds)
 	}
-	if doc.Route.DefaultDomainResolver != "local" || len(doc.Route.Rules) != 2 {
+	if doc.Route.DefaultDomainResolver != "local" || len(doc.Route.Rules) != 5 {
 		t.Errorf("unexpected route: %+v", doc.Route)
 	}
 	if len(doc.Endpoints) != 1 || doc.Endpoints[0]["tag"] != "wg-1" {
 		t.Errorf("unexpected endpoints: %+v", doc.Endpoints)
 	}
-	if len(doc.Outbounds) != 4 {
-		t.Fatalf("got %d outbounds, want 4 (vmess, 2 detours, direct)", len(doc.Outbounds))
+	if len(doc.Outbounds) != 8 {
+		t.Fatalf("got %d outbounds, want 8 (vmess, 3 naive, 3 detours, direct)", len(doc.Outbounds))
 	}
 	if doc.Outbounds[0]["network"] != "tcp" {
 		t.Errorf("legacy vmess network = %v, want tcp", doc.Outbounds[0]["network"])
 	}
-	if doc.Outbounds[1]["tag"] != "stls-1" || doc.Outbounds[2]["tag"] != "legacy-detour" || doc.Outbounds[2]["network"] != "tcp" || doc.Outbounds[3]["tag"] != "direct" {
-		t.Errorf("unexpected auxiliary outbounds: %+v", doc.Outbounds[1:])
+	wantDefaultWindow := float64(singbox.DefaultNaiveStreamReceiveWindow)
+	if doc.Outbounds[1]["tag"] != "naive-default" || doc.Outbounds[1]["stream_receive_window"] != wantDefaultWindow {
+		t.Errorf("naive-default stream_receive_window = %v, want %v", doc.Outbounds[1]["stream_receive_window"], wantDefaultWindow)
+	}
+	if doc.Outbounds[2]["tag"] != "naive-null" || doc.Outbounds[2]["stream_receive_window"] != wantDefaultWindow {
+		t.Errorf("naive-null stream_receive_window = %v, want %v", doc.Outbounds[2]["stream_receive_window"], wantDefaultWindow)
+	}
+	if doc.Outbounds[3]["tag"] != "naive-explicit" || doc.Outbounds[3]["stream_receive_window"] != float64(1048576) {
+		t.Errorf("naive-explicit stream_receive_window = %v, want 1048576", doc.Outbounds[3]["stream_receive_window"])
+	}
+	if doc.Outbounds[4]["tag"] != "stls-1" || doc.Outbounds[5]["tag"] != "legacy-detour" || doc.Outbounds[5]["network"] != "tcp" || doc.Outbounds[6]["tag"] != "naive-detour" || doc.Outbounds[6]["stream_receive_window"] != wantDefaultWindow || doc.Outbounds[7]["tag"] != "direct" {
+		t.Errorf("unexpected auxiliary outbounds: %+v", doc.Outbounds[4:])
+	}
+	if string(naiveDefaultRaw) != origNaiveDefault {
+		t.Errorf("caller naive RawJSON was mutated: got %s, want %s", naiveDefaultRaw, origNaiveDefault)
 	}
 }
 

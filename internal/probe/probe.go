@@ -13,18 +13,12 @@ import (
 )
 
 const (
-	defaultTimeout             = 5 * time.Second
-	defaultLivenessConcurrency = 128
-	defaultSpeedConcurrency    = 16
-	defaultMediaConcurrency    = 32
-	defaultSubnetConcurrency   = 2
-	stage3SemFactor            = 6
-	minStage3SemCapacity       = 192
-	defaultDownloadTimeout     = 10 * time.Second
-	defaultDownloadMB          = 10
-	defaultSSEDuration         = 6 * time.Second
-	defaultSSEMaxGap           = 3 * time.Second
-	defaultSSHTarget           = "github.com:22"
+	defaultTimeout         = 5 * time.Second
+	defaultDownloadTimeout = 5 * time.Second
+	defaultDownloadMB      = 4
+	defaultSSEDuration     = 4 * time.Second
+	defaultSSEMaxGap       = 2 * time.Second
+	defaultSSHTarget       = "github.com:22"
 )
 
 // DialFunc dials a network address through a candidate proxy outbound.
@@ -32,10 +26,11 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // Candidate describes one proxy outbound to probe.
 type Candidate struct {
-	ID         string
-	IsSelf     bool
-	ServerHost string
-	Dial       DialFunc
+	ID             string
+	IsSelf         bool
+	FromLastResult bool
+	ServerHost     string
+	Dial           DialFunc
 }
 
 // ProgressEvent reports cumulative progress snapshots across the streaming pipeline
@@ -56,6 +51,7 @@ type ProgressEvent struct {
 // for a probe run.
 type Options struct {
 	Timeout             time.Duration
+	Concurrent          int
 	LivenessConcurrency int
 	SpeedConcurrency    int
 	MediaConcurrency    int
@@ -134,9 +130,12 @@ func defaultEndpoints() endpoints {
 			"https://cp.cloudflare.com/generate_204",
 		},
 		speedURLs: []string{
+			"https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe",
 			"https://dl.google.com/go/go1.24.1.linux-amd64.tar.gz",
-			"https://cachefly.cachefly.net/10mb.test",
-			"https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-linux-amd64.tar.gz",
+			"https://updates.cdn-apple.com/2025FallFCS/fullrestores/089-12066/4F86CB11-E6FA-47CB-96A8-527A4CBD9273/iPhone18,3_26.1_23B85_Restore.ipsw",
+			"https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.0-linux-x86_64.tar.gz",
+			"https://update.code.visualstudio.com/1.102.0/win32-x64-user/stable",
+			"https://awscli.amazonaws.com/AWSCLIV2.msi",
 		},
 		cfTraceURLs: []string{
 			"https://1.0.0.1/cdn-cgi/trace",
@@ -174,18 +173,6 @@ func (o Options) withDefaults() Options {
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
 	}
-	if o.LivenessConcurrency <= 0 {
-		o.LivenessConcurrency = defaultLivenessConcurrency
-	}
-	if o.SpeedConcurrency <= 0 {
-		o.SpeedConcurrency = defaultSpeedConcurrency
-	}
-	if o.MediaConcurrency <= 0 {
-		o.MediaConcurrency = defaultMediaConcurrency
-	}
-	if o.SubnetConcurrency <= 0 {
-		o.SubnetConcurrency = defaultSubnetConcurrency
-	}
 	if o.DownloadTimeout <= 0 {
 		o.DownloadTimeout = defaultDownloadTimeout
 	}
@@ -207,7 +194,7 @@ func (o Options) withDefaults() Options {
 // Run executes the three-stage probe pipeline for candidates and returns a
 // result slice aligned by index with candidates.
 func Run(ctx context.Context, candidates []Candidate, opts Options) []Result {
-	return run(ctx, candidates, opts, defaultEndpoints())
+	return runWithGuard(ctx, candidates, opts, defaultEndpoints(), defaultHealthProbe)
 }
 
 type progressTracker struct {
@@ -237,6 +224,10 @@ func (p *progressTracker) update(fn func(ev *ProgressEvent)) {
 }
 
 func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints) []Result {
+	return runWithGuard(ctx, candidates, opts, ep, nil)
+}
+
+func runWithGuard(ctx context.Context, candidates []Candidate, opts Options, ep endpoints, probeFn func(context.Context) bool) []Result {
 	opts = opts.withDefaults()
 	results := make([]Result, len(candidates))
 	for i := range results {
@@ -249,15 +240,22 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 		return results
 	}
 
-	var selfTotal int
+	var (
+		selfTotal       int
+		priorityIndices []int
+		coldIndices     []int
+	)
 	clients := make([]*http.Client, len(candidates))
-	allIndices := make([]int, len(candidates))
 	for i, c := range candidates {
 		if c.IsSelf {
 			selfTotal++
 		}
+		if c.IsSelf || c.FromLastResult {
+			priorityIndices = append(priorityIndices, i)
+		} else {
+			coldIndices = append(coldIndices, i)
+		}
 		clients[i] = newProbeClient(c.Dial, opts.Timeout)
-		allIndices[i] = i
 	}
 	defer func() {
 		for _, client := range clients {
@@ -265,11 +263,16 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 		}
 	}()
 
-	orderedIndices := interleaveBySubnet(candidates, allIndices, nil)
+	orderedIndices := append(interleaveBySubnet(candidates, priorityIndices, nil), interleaveBySubnet(candidates, coldIndices, nil)...)
 	progress := newProgressTracker(opts.OnProgress, len(candidates), selfTotal)
 
 	nonSelfTotal := len(candidates) - selfTotal
 	speedEnabled := opts.SpeedTestURL != "" && nonSelfTotal > 0
+	aliveConc, speedConc, mediaConc, subnetConc := ResolveConcurrency(len(candidates), nonSelfTotal, opts)
+	ng := newNetGuard(len(candidates), nonSelfTotal, aliveConc, speedConc, mediaConc, probeFn)
+	stopGuard := ng.start(ctx)
+	defer stopGuard()
+
 	// Buffer downstream queues so earlier stages never block on later ones
 	mediaChan := make(chan int, len(candidates))
 	livenessJobs := make(chan int)
@@ -284,23 +287,24 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 	if speedEnabled {
 		subnets, stopResolve = startSubnetResolver(ctx, candidates)
 		defer stopResolve()
-		speedQ = newSpeedQueue(ctx, opts.SubnetConcurrency)
+		speedQ = newSpeedQueue(ctx, subnetConc)
 		defer speedQ.stop()
-		if opts.TotalSpeedLimitMBps > 0 {
-			bytesPerSec := opts.TotalSpeedLimitMBps * bytesPerMiB
-			burst := max(bytesPerSec, maxRateChunkBytes)
-			globalLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
+		limitMBps := opts.TotalSpeedLimitMBps
+		if limitMBps <= 0 {
+			limitMBps = defaultAutoSpeedCeilingMBps
 		}
+		bytesPerSec := limitMBps * bytesPerMiB
+		burst := max(bytesPerSec, maxRateChunkBytes)
+		globalLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 		speedURLs = resolveSpeedURLs(opts.SpeedTestURL, ep.speedURLs)
 	}
 
 	riskCache := newIPRiskCache()
-	mediaCtx := withRequestSem(ctx, max(opts.MediaConcurrency*stage3SemFactor, minStage3SemCapacity))
+	mediaCtx := withRequestGate(ctx, ng.gateMedia)
 
 	var wg1, wg2, wg3 sync.WaitGroup
 
-	stage3Workers := min(opts.MediaConcurrency, len(candidates))
-	for range stage3Workers {
+	for range mediaConc {
 		wg3.Add(1)
 		go func() {
 			defer wg3.Done()
@@ -318,8 +322,7 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 	}
 
 	if speedEnabled {
-		stage2Workers := min(opts.SpeedConcurrency, nonSelfTotal)
-		for range stage2Workers {
+		for range speedConc {
 			wg2.Add(1)
 			go func() {
 				defer wg2.Done()
@@ -328,10 +331,26 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 					if !popped {
 						return
 					}
-					speedKBps, ok := probeSpeed(ctx, clients[idx], candidates[idx], idx, speedURLs, opts, globalLimiter)
+					releaseSpeed, err := ng.gateSpeed.acquire(ctx)
+					if err != nil {
+						speedQ.done(key)
+						return
+					}
+					speedKBps, bytesRead, ok := probeSpeed(ctx, clients[idx], candidates[idx], idx, speedURLs, opts, globalLimiter)
+					passed := ok && (opts.MinSpeedKBps <= 0 || speedKBps >= opts.MinSpeedKBps)
+					if ctx.Err() == nil && ng.recordSpeedOutcome(passed, bytesRead) {
+						releaseSpeed()
+						if releaseRetry, retryErr := ng.gateSpeed.acquire(ctx); retryErr == nil {
+							speedKBps, _, ok = probeSpeed(ctx, clients[idx], candidates[idx], idx, speedURLs, opts, globalLimiter)
+							passed = ok && (opts.MinSpeedKBps <= 0 || speedKBps >= opts.MinSpeedKBps)
+							releaseRetry()
+						}
+					} else {
+						releaseSpeed()
+					}
 					speedQ.done(key)
 					results[idx].SpeedKBps = speedKBps
-					if opts.MinSpeedKBps > 0 && (!ok || speedKBps < opts.MinSpeedKBps) {
+					if opts.MinSpeedKBps > 0 && !passed {
 						results[idx].Alive = false
 						closeClient(clients[idx])
 						progress.update(func(ev *ProgressEvent) {
@@ -358,8 +377,7 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 		}
 	}
 
-	stage1Workers := min(opts.LivenessConcurrency, len(candidates))
-	for range stage1Workers {
+	for range aliveConc {
 		wg1.Add(1)
 		go func() {
 			defer wg1.Done()
@@ -367,7 +385,22 @@ func run(ctx context.Context, candidates []Candidate, opts Options, ep endpoints
 				if ctx.Err() != nil {
 					return
 				}
-				alive, coldMs, reusedMs := probeLiveness(ctx, clients[idx], opts.Timeout, ep.livenessURLs)
+				releaseAlive, err := ng.gateAlive.acquire(ctx)
+				if err != nil {
+					return
+				}
+				measureReused := candidates[idx].IsSelf || !speedEnabled
+				alive, coldMs, reusedMs := probeLivenessMode(ctx, clients[idx], opts.Timeout, ep.livenessURLs, measureReused)
+				if !alive && ctx.Err() == nil && ng.degraded.Load() && ng.takeAliveRecheck() {
+					timer := time.NewTimer(aliveRecheckDelay)
+					select {
+					case <-timer.C:
+						alive, coldMs, reusedMs = probeLivenessMode(ctx, clients[idx], opts.Timeout, ep.livenessURLs, measureReused)
+					case <-ctx.Done():
+						timer.Stop()
+					}
+				}
+				releaseAlive()
 				results[idx].Alive = alive
 				results[idx].ColdRTTMs = coldMs
 				results[idx].ReusedRTTMs = reusedMs
@@ -423,6 +456,7 @@ feedLoop:
 	}
 	close(mediaChan)
 	wg3.Wait()
+	stopGuard()
 
 	progress.update(func(ev *ProgressEvent) {
 		ev.Done = true

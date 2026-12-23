@@ -48,14 +48,15 @@ type ProgressEvent struct {
 
 // Candidate represents one deduplicated outbound or endpoint ready for probing.
 type Candidate struct {
-	Origin       string
-	Kind         string
-	BaseTag      string
-	EntryCountry string
-	ServerHost   string
-	DetourTag    string
-	RawJSON      json.RawMessage
-	IsSelf       bool
+	Origin         string
+	Kind           string
+	BaseTag        string
+	EntryCountry   string
+	ServerHost     string
+	DetourTag      string
+	RawJSON        json.RawMessage
+	IsSelf         bool
+	FromLastResult bool
 }
 
 // Result holds ingested candidates, referenced auxiliary detour outbounds, and non-fatal warnings.

@@ -20,6 +20,7 @@ const (
 	bytesPerMiB           = 1024 * 1024
 	maxRateChunkBytes     = 32 * 1024
 	maxSpeedAttempts      = 2
+	maxSpeedIdleTimeout   = 2500 * time.Millisecond
 	dnsResolveConcurrency = 16
 	dnsResolveTimeout     = 1500 * time.Millisecond
 )
@@ -31,51 +32,91 @@ func resolveSpeedURLs(configured string, pool []string) []string {
 	return []string{configured}
 }
 
-func probeSpeed(ctx context.Context, client *http.Client, c Candidate, idx int, urls []string, opts Options, globalLimiter *rate.Limiter) (int64, bool) {
+func probeSpeed(ctx context.Context, client *http.Client, c Candidate, idx int, urls []string, opts Options, globalLimiter *rate.Limiter) (int64, int64, bool) {
 	if c.IsSelf || len(urls) == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 
-	idleTimeout := opts.DownloadTimeout
+	idleTimeout := min(opts.DownloadTimeout, maxSpeedIdleTimeout)
 	if opts.Timeout > 0 {
-		idleTimeout = min(opts.Timeout, opts.DownloadTimeout)
+		idleTimeout = min(idleTimeout, opts.Timeout)
 	}
 	maxBytes := int64(opts.DownloadMB) * bytesPerMiB
 	startIdx := idx % len(urls)
+	var lastBytes int64
 	for offset := range min(len(urls), maxSpeedAttempts) {
 		if ctx.Err() != nil {
-			return 0, false
+			return 0, lastBytes, false
 		}
 		targetURL := urls[(startIdx+offset)%len(urls)]
-		speedKBps, ok, timedOut := downloadOnce(ctx, client, targetURL, opts.DownloadTimeout, idleTimeout, maxBytes, globalLimiter)
+		speedKBps, bytesRead, ok, timedOut := downloadOnce(ctx, client, targetURL, opts.DownloadTimeout, idleTimeout, maxBytes, globalLimiter)
+		lastBytes = max(lastBytes, bytesRead)
 		if ok {
-			return speedKBps, true
+			return speedKBps, bytesRead, true
 		}
 		if timedOut {
-			return 0, false
+			return 0, bytesRead, false
 		}
 	}
-	return 0, false
+	return 0, lastBytes, false
 }
 
-func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeout, idleTimeout time.Duration, maxBytes int64, globalLimiter *rate.Limiter) (int64, bool, bool) {
-	dlCtx, cancel := context.WithTimeout(ctx, timeout)
+func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeout, idleTimeout time.Duration, maxBytes int64, globalLimiter *rate.Limiter) (int64, int64, bool, bool) {
+	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	var timedOut atomic.Bool
+	var headerTimer *time.Timer
+	if timeout > 0 {
+		// Split header and body budgets so slow TLS or redirects do not starve TCP slow-start
+		headerTimer = time.AfterFunc(timeout, func() {
+			timedOut.Store(true)
+			cancel()
+		})
+	}
 
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, false, false
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
+		return 0, 0, false, false
 	}
 	req.Header.Set("User-Agent", browserUserAgent)
 
 	resp, err := client.Do(req)
+	headerExpired := headerTimer != nil && !headerTimer.Stop()
 	if err != nil {
-		return 0, false, errors.Is(err, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
+		if ctx.Err() != nil {
+			return 0, 0, false, false
+		}
+		return 0, 0, false, timedOut.Load() || headerExpired || errors.Is(err, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return 0, false, false
+		return 0, 0, false, false
+	}
+	if headerExpired || timedOut.Load() {
+		return 0, 0, false, ctx.Err() == nil
+	}
+
+	if timeout > 0 {
+		bodyTimer := time.AfterFunc(timeout, func() {
+			timedOut.Store(true)
+			cancel()
+		})
+		defer bodyTimer.Stop()
+	}
+
+	var idleTimer *time.Timer
+	if idleTimeout > 0 {
+		// Guard against mid-stream 0-byte stalls before body timeout expires
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			timedOut.Store(true)
+			cancel()
+		})
+		defer idleTimer.Stop()
 	}
 
 	reader := io.LimitReader(resp.Body, maxBytes)
@@ -85,18 +126,8 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 			body:      reader,
 			limiter:   globalLimiter,
 			chunkSize: min(maxRateChunkBytes, globalLimiter.Burst()),
+			idleTimer: idleTimer,
 		}
-	}
-
-	var idleTimedOut atomic.Bool
-	var idleTimer *time.Timer
-	if idleTimeout > 0 {
-		// Guard against mid-stream 0-byte stalls before DownloadTimeout expires
-		idleTimer = time.AfterFunc(idleTimeout, func() {
-			idleTimedOut.Store(true)
-			cancel()
-		})
-		defer idleTimer.Stop()
 	}
 
 	start := time.Now()
@@ -107,27 +138,27 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL string, timeo
 		n, err := reader.Read(buf)
 		if n > 0 {
 			bytesRead += int64(n)
-			if idleTimer != nil {
-				idleTimer.Reset(idleTimeout)
-			}
 		}
 		if err != nil {
 			readErr = err
 			break
 		}
+		if n > 0 && idleTimer != nil {
+			idleTimer.Reset(idleTimeout)
+		}
 	}
 	elapsed := max(time.Since(start), time.Millisecond)
 
 	if ctx.Err() != nil {
-		return 0, false, false
+		return 0, bytesRead, false, false
 	}
-	// Timeout with bytes received still yields sampled throughput for MinSpeedKBps.
-	dlTimedOut := idleTimedOut.Load() || errors.Is(readErr, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
+	// Timeout with bytes received still yields sampled throughput for MinSpeedKBps
+	dlTimedOut := timedOut.Load() || errors.Is(readErr, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
 	if bytesRead > 0 && (readErr == nil || errors.Is(readErr, io.EOF) || dlTimedOut) {
 		speedKBps := int64(float64(bytesRead) / float64(bytesPerKiB) / elapsed.Seconds())
-		return speedKBps, true, false
+		return speedKBps, bytesRead, true, false
 	}
-	return 0, false, dlTimedOut
+	return 0, bytesRead, false, dlTimedOut
 }
 
 type rateLimitedReader struct {
@@ -135,6 +166,7 @@ type rateLimitedReader struct {
 	body      io.Reader
 	limiter   *rate.Limiter
 	chunkSize int
+	idleTimer *time.Timer
 }
 
 func (r *rateLimitedReader) Read(p []byte) (int, error) {
@@ -143,12 +175,16 @@ func (r *rateLimitedReader) Read(p []byte) (int, error) {
 	}
 	n, err := r.body.Read(p)
 	if n > 0 {
+		// Pause idle watchdog during limiter waits; bodyTimer still bounds total duration
+		if r.idleTimer != nil {
+			r.idleTimer.Stop()
+		}
 		if waitErr := r.limiter.WaitN(r.ctx, n); waitErr != nil {
 			// x/time/rate returns an unwrapped deadline error when the wait would exceed ctx.
 			if r.ctx.Err() == nil && strings.Contains(waitErr.Error(), "exceed context deadline") {
-				return n, context.DeadlineExceeded
+				return 0, context.DeadlineExceeded
 			}
-			return n, waitErr
+			return 0, waitErr
 		}
 	}
 	return n, err
@@ -223,6 +259,9 @@ func (q *speedQueue) pop() (int, string, bool) {
 				delete(q.queues, key)
 				copy(q.order[i:], q.order[i+1:])
 				q.order = q.order[:len(q.order)-1]
+				if q.closed && len(q.order) == 0 {
+					q.cond.Broadcast()
+				}
 			} else {
 				q.queues[key] = items[1:]
 				// Rotate active subnet to the tail so workers share capacity across subnets
@@ -242,16 +281,16 @@ func (q *speedQueue) pop() (int, string, bool) {
 }
 
 func (q *speedQueue) done(key string) {
-	if key == "" {
-		return
-	}
 	q.mu.Lock()
-	if q.inFlight[key] <= 1 {
-		delete(q.inFlight, key)
-	} else {
-		q.inFlight[key]--
+	if key != "" {
+		if q.inFlight[key] <= 1 {
+			delete(q.inFlight, key)
+		} else {
+			q.inFlight[key]--
+		}
 	}
-	q.cond.Signal()
+	// Broadcast even for empty keys so closed-empty waiters cannot miss their exit wakeup
+	q.cond.Broadcast()
 	q.mu.Unlock()
 }
 

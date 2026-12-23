@@ -20,6 +20,7 @@ import (
 type Config struct {
 	UseLastResult       bool     `yaml:"use-last-result"`
 	TimeoutMs           int      `yaml:"timeout-ms"`
+	Concurrent          int      `yaml:"concurrent"`
 	LivenessConcurrency int      `yaml:"liveness-concurrency"`
 	SpeedConcurrency    int      `yaml:"speed-concurrency"`
 	MediaConcurrency    int      `yaml:"media-concurrency"`
@@ -41,22 +42,23 @@ type Config struct {
 func defaultConfig() Config {
 	return Config{
 		UseLastResult:       true,
-		TimeoutMs:           6000,
-		LivenessConcurrency: 128,
-		SpeedConcurrency:    16,
-		MediaConcurrency:    32,
-		SubnetConcurrency:   2,
+		TimeoutMs:           5000,
+		Concurrent:          10,
+		LivenessConcurrency: 0,
+		SpeedConcurrency:    0,
+		MediaConcurrency:    0,
+		SubnetConcurrency:   0,
 		MinSpeedKBps:        512,
-		DownloadTimeoutSec:  10,
-		DownloadMB:          10,
+		DownloadTimeoutSec:  5,
+		DownloadMB:          4,
 		TotalSpeedLimitMBps: 0,
 		SpeedTestURL:        "random",
 		SSEURL:              "https://stream.wikimedia.org/v2/stream/recentchange",
 		SSEDurationSec:      4,
 		SSEMaxGapSec:        2,
 		SSHTarget:           "github.com:22",
-		SubFetchTimeoutSec:  15,
-		SubFetchRetries:     3,
+		SubFetchTimeoutSec:  10,
+		SubFetchRetries:     2,
 		Platforms: []string{
 			"iprisk",
 			"openai",
@@ -135,17 +137,20 @@ func (c Config) validate() error {
 	if c.TimeoutMs <= 0 || int64(c.TimeoutMs) > maxTimeoutMs {
 		return errors.New("timeout-ms must be positive and fit in time.Duration")
 	}
-	if c.LivenessConcurrency <= 0 {
-		return errors.New("liveness-concurrency must be positive")
+	if c.Concurrent <= 0 {
+		return errors.New("concurrent must be positive")
 	}
-	if c.SpeedConcurrency <= 0 {
-		return errors.New("speed-concurrency must be positive")
+	if c.LivenessConcurrency < 0 {
+		return errors.New("liveness-concurrency must not be negative")
 	}
-	if c.MediaConcurrency <= 0 {
-		return errors.New("media-concurrency must be positive")
+	if c.SpeedConcurrency < 0 {
+		return errors.New("speed-concurrency must not be negative")
 	}
-	if c.SubnetConcurrency <= 0 {
-		return errors.New("subnet-concurrency must be positive")
+	if c.MediaConcurrency < 0 {
+		return errors.New("media-concurrency must not be negative")
+	}
+	if c.SubnetConcurrency < 0 {
+		return errors.New("subnet-concurrency must not be negative")
 	}
 	if c.MinSpeedKBps < 0 {
 		return errors.New("min-speed-kbps must not be negative")

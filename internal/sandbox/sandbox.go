@@ -282,7 +282,7 @@ func buildConfig(opts Options, port int, password string) ([]byte, error) {
 		if entry.Kind == state.KindEndpoint {
 			endpoints = append(endpoints, entry.RawJSON)
 		} else {
-			outbounds = append(outbounds, pinLegacyVMessTCP(entry.RawJSON))
+			outbounds = append(outbounds, prepareSandboxOutbound(entry.RawJSON))
 		}
 	}
 
@@ -292,7 +292,7 @@ func buildConfig(opts Options, port int, password string) ([]byte, error) {
 			continue
 		}
 		seenTags[tag] = true
-		outbounds = append(outbounds, pinLegacyVMessTCP(raw))
+		outbounds = append(outbounds, prepareSandboxOutbound(raw))
 	}
 	if !seenTags["direct"] {
 		outbounds = append(outbounds, json.RawMessage(`{"type":"direct","tag":"direct"}`))
@@ -320,12 +320,14 @@ func buildConfig(opts Options, port int, password string) ([]byte, error) {
 	return json.Marshal(cfg)
 }
 
-func pinLegacyVMessTCP(raw json.RawMessage) json.RawMessage {
-	pinned, changed, err := singbox.PinLegacyVMessTCP(raw)
-	if err != nil || !changed {
-		return raw
+func prepareSandboxOutbound(raw json.RawMessage) json.RawMessage {
+	if pinned, changed, err := singbox.PinLegacyVMessTCP(raw); err == nil && changed {
+		return pinned
 	}
-	return pinned
+	if capped, changed, err := singbox.CapNaiveStreamWindow(raw); err == nil && changed {
+		return capped
+	}
+	return raw
 }
 
 func rawTag(raw json.RawMessage) string {

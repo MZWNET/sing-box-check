@@ -31,14 +31,14 @@ func probeSSH(ctx context.Context, dial DialFunc, target string, timeout time.Du
 }
 
 func checkSSHBanner(ctx context.Context, dial DialFunc, target string, timeout time.Duration) bool {
-	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	release, err := acquireRequestSem(attemptCtx)
+	release, err := acquireRequestSem(ctx)
 	if err != nil {
 		return false
 	}
 	defer release()
+
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	conn, err := dial(attemptCtx, "tcp", target)
 	if err != nil {

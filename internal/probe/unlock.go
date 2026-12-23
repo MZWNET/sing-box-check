@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const unlockBodyLimit = 512 << 10
+const unlockBodyLimit = 256 << 10
 
 var (
 	geminiRegionREs = []*regexp.Regexp{
@@ -62,19 +62,15 @@ func probeOpenAI(ctx context.Context, client *http.Client, timeout time.Duration
 		if ep.openaiCookieURL == "" {
 			return false
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		status, resp, body, err := doGET(reqCtx, client, ep.openaiCookieURL, nil, geoBodyLimit)
-		cancel()
+		status, resp, body, err := doGETWithTimeout(ctx, client, timeout, ep.openaiCookieURL, nil, geoBodyLimit)
 		return err == nil && status == http.StatusOK && !isCFChallenge(resp, body) && !containsAnyFold(string(body), "unsupported_country")
 	}
 	checkClient := func() bool {
 		if ep.openaiClientURL == "" {
 			return false
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		headers := map[string]string{"User-Agent": iosChatGPTUserAgent}
-		status, resp, body, err := doGET(reqCtx, client, ep.openaiClientURL, headers, geoBodyLimit)
-		cancel()
+		status, resp, body, err := doGETWithTimeout(ctx, client, timeout, ep.openaiClientURL, headers, geoBodyLimit)
 		if err != nil || isCFChallenge(resp, body) {
 			return false
 		}
@@ -117,9 +113,7 @@ func probeClaude(ctx context.Context, client *http.Client, timeout time.Duration
 		return ""
 	}
 
-	traceCtx, traceCancel := context.WithTimeout(ctx, timeout)
-	defer traceCancel()
-	loginCtx, loginCancel := context.WithTimeout(ctx, timeout)
+	loginCtx, loginCancel := context.WithCancel(ctx)
 	defer loginCancel()
 
 	var (
@@ -129,7 +123,7 @@ func probeClaude(ctx context.Context, client *http.Client, timeout time.Duration
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		loginStatus, loginResp, loginBody, loginErr := doGET(loginCtx, client, ep.claudeLoginURL, nil, defaultBodyLimit)
+		loginStatus, loginResp, loginBody, loginErr := doGETWithTimeout(loginCtx, client, timeout, ep.claudeLoginURL, nil, defaultBodyLimit)
 		if loginErr != nil || loginStatus == http.StatusForbidden || loginStatus == http.StatusUnavailableForLegalReasons || loginStatus >= 500 {
 			return
 		}
@@ -142,7 +136,7 @@ func probeClaude(ctx context.Context, client *http.Client, timeout time.Duration
 		loginOK = true
 	}()
 
-	status, _, body, err := doGET(traceCtx, client, ep.claudeTraceURL, nil, geoBodyLimit)
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.claudeTraceURL, nil, geoBodyLimit)
 	var loc string
 	if err == nil && status == http.StatusOK {
 		_, loc = parseCFTrace(string(body))
@@ -167,9 +161,7 @@ func probeGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	if ep.geminiURL == "" {
 		return "", ""
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, _, body, err := doGET(reqCtx, client, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, unlockBodyLimit)
-	cancel()
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, unlockBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return "", ""
 	}
@@ -180,9 +172,7 @@ func probeGemini(ctx context.Context, client *http.Client, timeout time.Duration
 
 	region := firstMatchCountry(text, geminiRegionREs)
 	if region == "" && ep.googleTermsURL != "" {
-		termsCtx, termsCancel := context.WithTimeout(ctx, timeout)
-		tStatus, _, tBody, tErr := doGET(termsCtx, client, ep.googleTermsURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, defaultBodyLimit)
-		termsCancel()
+		tStatus, _, tBody, tErr := doGETWithTimeout(ctx, client, timeout, ep.googleTermsURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, defaultBodyLimit)
 		if tErr == nil && tStatus == http.StatusOK {
 			region = firstMatchCountry(string(tBody), googleTermsRegionREs)
 		}
@@ -195,9 +185,7 @@ func probeGemini(ctx context.Context, client *http.Client, timeout time.Duration
 
 func probeCopilot(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) bool {
 	if ep.copilotAPIURL != "" {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		status, resp, body, err := doGET(reqCtx, client, ep.copilotAPIURL, nil, defaultBodyLimit)
-		cancel()
+		status, resp, body, err := doGETWithTimeout(ctx, client, timeout, ep.copilotAPIURL, nil, defaultBodyLimit)
 		if err == nil {
 			if isCNBingRedirect(resp) || status == http.StatusForbidden || status == http.StatusUnavailableForLegalReasons {
 				return false
@@ -210,9 +198,7 @@ func probeCopilot(ctx context.Context, client *http.Client, timeout time.Duratio
 	if ep.copilotWebURL == "" {
 		return false
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, resp, body, err := doGET(reqCtx, client, ep.copilotWebURL, nil, defaultBodyLimit)
-	cancel()
+	status, resp, body, err := doGETWithTimeout(ctx, client, timeout, ep.copilotWebURL, nil, defaultBodyLimit)
 	if err != nil || isCNBingRedirect(resp) || status != http.StatusOK {
 		return false
 	}
@@ -227,13 +213,11 @@ func probeYouTube(ctx context.Context, client *http.Client, timeout time.Duratio
 	if ep.youtubeRedURL == "" {
 		return "", ""
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	headers := map[string]string{
 		"Accept-Language": "en-US,en;q=0.9",
 		"Cookie":          "CONSENT=YES+cb.20210328-17-p0.en+FX+417",
 	}
-	status, _, body, err := doGET(reqCtx, client, ep.youtubeRedURL, headers, unlockBodyLimit)
-	cancel()
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.youtubeRedURL, headers, unlockBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return "", ""
 	}
@@ -280,9 +264,7 @@ func probeNetflix(ctx context.Context, client *http.Client, timeout time.Duratio
 }
 
 func checkNetflixTitle(ctx context.Context, client *http.Client, timeout time.Duration, titleURL string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, resp, body, err := doGET(reqCtx, client, titleURL, nil, defaultBodyLimit)
-	cancel()
+	status, resp, body, err := doGETWithTimeout(ctx, client, timeout, titleURL, nil, defaultBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return false
 	}
@@ -324,14 +306,14 @@ func probeDisney(ctx context.Context, client *http.Client, timeout time.Duration
 }
 
 func checkDisneyDevicesBlocked(ctx context.Context, client *http.Client, timeout time.Duration, devicesURL string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	release, err := acquireRequestSem(reqCtx)
+	release, err := acquireRequestSem(ctx)
 	if err != nil {
 		return false
 	}
 	defer release()
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	payload := []byte(`{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"macosx","attributes":{}}`)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, devicesURL, bytes.NewReader(payload))
@@ -351,9 +333,7 @@ func checkDisneyDevicesBlocked(ctx context.Context, client *http.Client, timeout
 }
 
 func checkDisneyWeb(ctx context.Context, client *http.Client, timeout time.Duration, webURL string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, resp, body, err := doGET(reqCtx, client, webURL, nil, defaultBodyLimit)
-	cancel()
+	status, resp, body, err := doGETWithTimeout(ctx, client, timeout, webURL, nil, defaultBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return false
 	}
@@ -367,9 +347,7 @@ func probeTikTok(ctx context.Context, client *http.Client, timeout time.Duration
 	if ep.tiktokURL == "" {
 		return ""
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	status, _, body, err := doGET(reqCtx, client, ep.tiktokURL, nil, unlockBodyLimit)
-	cancel()
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.tiktokURL, nil, unlockBodyLimit)
 	if err != nil || status != http.StatusOK {
 		return ""
 	}
@@ -384,13 +362,46 @@ func isCFChallenge(resp *http.Response, body []byte) bool {
 }
 
 func containsAnyFold(haystack string, needles ...string) bool {
-	lower := strings.ToLower(haystack)
 	for _, needle := range needles {
-		if strings.Contains(lower, needle) {
+		if containsFoldASCII(haystack, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+func containsFoldASCII(haystack, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(needle) > len(haystack) {
+		return false
+	}
+	first := toLowerASCII(needle[0])
+	limit := len(haystack) - len(needle)
+	for i := 0; i <= limit; i++ {
+		if toLowerASCII(haystack[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(needle); j++ {
+			if toLowerASCII(haystack[i+j]) != toLowerASCII(needle[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 func firstMatchCountry(body string, patterns []*regexp.Regexp) string {

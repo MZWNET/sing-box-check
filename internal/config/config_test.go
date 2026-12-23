@@ -23,20 +23,41 @@ func TestLoad(t *testing.T) {
 				if !cfg.UseLastResult {
 					t.Error("UseLastResult = false, want true")
 				}
-				if cfg.Timeout() != 6*time.Second {
-					t.Errorf("Timeout() = %v, want 6s", cfg.Timeout())
+				if cfg.Timeout() != 5*time.Second {
+					t.Errorf("Timeout() = %v, want 5s", cfg.Timeout())
 				}
-				if cfg.LivenessConcurrency != 128 {
-					t.Errorf("LivenessConcurrency = %d, want 128", cfg.LivenessConcurrency)
+				if cfg.Concurrent != 10 {
+					t.Errorf("Concurrent = %d, want 10", cfg.Concurrent)
 				}
-				if cfg.SpeedConcurrency != 16 {
-					t.Errorf("SpeedConcurrency = %d, want 16", cfg.SpeedConcurrency)
+				if cfg.LivenessConcurrency != 0 {
+					t.Errorf("LivenessConcurrency = %d, want 0", cfg.LivenessConcurrency)
 				}
-				if cfg.MediaConcurrency != 32 {
-					t.Errorf("MediaConcurrency = %d, want 32", cfg.MediaConcurrency)
+				if cfg.SpeedConcurrency != 0 {
+					t.Errorf("SpeedConcurrency = %d, want 0", cfg.SpeedConcurrency)
+				}
+				if cfg.MediaConcurrency != 0 {
+					t.Errorf("MediaConcurrency = %d, want 0", cfg.MediaConcurrency)
+				}
+				if cfg.SubnetConcurrency != 0 {
+					t.Errorf("SubnetConcurrency = %d, want 0", cfg.SubnetConcurrency)
+				}
+				if cfg.MinSpeedKBps != 512 {
+					t.Errorf("MinSpeedKBps = %d, want 512", cfg.MinSpeedKBps)
+				}
+				if cfg.DownloadTimeout() != 5*time.Second {
+					t.Errorf("DownloadTimeout() = %v, want 5s", cfg.DownloadTimeout())
+				}
+				if cfg.DownloadMB != 4 {
+					t.Errorf("DownloadMB = %d, want 4", cfg.DownloadMB)
 				}
 				if cfg.SSEDuration() != 4*time.Second || cfg.SSEMaxGap() != 2*time.Second {
 					t.Errorf("unexpected default SSE durations: %v / %v", cfg.SSEDuration(), cfg.SSEMaxGap())
+				}
+				if cfg.SubFetchTimeout() != 10*time.Second {
+					t.Errorf("SubFetchTimeout() = %v, want 10s", cfg.SubFetchTimeout())
+				}
+				if cfg.SubFetchRetries != 2 {
+					t.Errorf("SubFetchRetries = %d, want 2", cfg.SubFetchRetries)
 				}
 				if !cfg.HasPlatform("SSE") || !cfg.HasPlatform("claude") {
 					t.Error("expected default platforms to include sse and claude")
@@ -48,6 +69,7 @@ func TestLoad(t *testing.T) {
 			yaml: `
 use-last-result: false
 timeout-ms: 4500
+concurrent: 20
 liveness-concurrency: 16
 speed-concurrency: 4
 media-concurrency: 8
@@ -69,6 +91,12 @@ platforms:
 			check: func(t *testing.T, cfg Config) {
 				if cfg.UseLastResult {
 					t.Error("UseLastResult = true, want false")
+				}
+				if cfg.Concurrent != 20 {
+					t.Errorf("Concurrent = %d, want 20", cfg.Concurrent)
+				}
+				if cfg.LivenessConcurrency != 16 || cfg.SpeedConcurrency != 4 || cfg.MediaConcurrency != 8 || cfg.SubnetConcurrency != 1 {
+					t.Errorf("unexpected explicit concurrencies: live=%d speed=%d media=%d subnet=%d", cfg.LivenessConcurrency, cfg.SpeedConcurrency, cfg.MediaConcurrency, cfg.SubnetConcurrency)
 				}
 				if cfg.MinSpeedKBps != 0 {
 					t.Errorf("MinSpeedKBps = %d, want 0", cfg.MinSpeedKBps)
@@ -93,6 +121,31 @@ platforms:
 		{
 			name:    "unknown field rejected",
 			yaml:    "unknown-key: 1\n",
+			wantErr: true,
+		},
+		{
+			name:    "zero concurrent rejected",
+			yaml:    "concurrent: 0\n",
+			wantErr: true,
+		},
+		{
+			name:    "negative liveness concurrency rejected",
+			yaml:    "liveness-concurrency: -1\n",
+			wantErr: true,
+		},
+		{
+			name:    "negative speed concurrency rejected",
+			yaml:    "speed-concurrency: -1\n",
+			wantErr: true,
+		},
+		{
+			name:    "negative media concurrency rejected",
+			yaml:    "media-concurrency: -1\n",
+			wantErr: true,
+		},
+		{
+			name:    "negative subnet concurrency rejected",
+			yaml:    "subnet-concurrency: -1\n",
 			wantErr: true,
 		},
 		{

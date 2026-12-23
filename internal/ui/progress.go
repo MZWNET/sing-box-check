@@ -415,19 +415,26 @@ func (r *Reporter) updateETALocked(pct int, elapsed time.Duration, now time.Time
 	if r.probe.Done || pct < 5 || elapsed < time.Second {
 		return 0, false
 	}
-	raw := time.Duration(float64(elapsed) * float64(100-pct) / float64(pct))
-	if raw < 0 {
-		raw = 0
-	}
-	if !r.hasETA {
-		r.smoothedETA = raw
-		r.hasETA = true
+	if !r.hasETA || pct > r.lastETAPct {
+		raw := time.Duration(float64(elapsed) * float64(100-pct) / float64(pct))
+		if raw < 0 {
+			raw = 0
+		}
+		if !r.hasETA {
+			r.smoothedETA = raw
+			r.hasETA = true
+		} else {
+			r.smoothedETA = time.Duration(0.75*float64(r.smoothedETA) + 0.25*float64(raw))
+		}
 		r.lastETAUpdate = now
 		r.lastETAPct = pct
-	} else if pct > r.lastETAPct || now.Sub(r.lastETAUpdate) >= 500*time.Millisecond {
-		r.smoothedETA = time.Duration(0.75*float64(r.smoothedETA) + 0.25*float64(raw))
+	} else if dt := now.Sub(r.lastETAUpdate); dt >= 500*time.Millisecond {
+		// Count down while percent stalls instead of extrapolating a rising ETA
+		r.smoothedETA -= dt
+		if r.smoothedETA < 0 {
+			r.smoothedETA = 0
+		}
 		r.lastETAUpdate = now
-		r.lastETAPct = pct
 	}
 	return r.smoothedETA, true
 }
