@@ -361,12 +361,18 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 		t.Fatalf("sg default = %v, want auto-proxy", byTag["sg"]["default"])
 	}
 
-	// Verify SSH disables interrupt_exist_connections on both selector and balancer.
+	// Verify SSH and Gemini disable interrupt_exist_connections on both selector and balancer.
 	if byTag["ssh"]["interrupt_exist_connections"] != false {
 		t.Fatalf("ssh interrupt_exist_connections = %v, want false", byTag["ssh"]["interrupt_exist_connections"])
 	}
 	if byTag["auto-ssh"]["interrupt_exist_connections"] != false {
 		t.Fatalf("auto-ssh interrupt_exist_connections = %v, want false", byTag["auto-ssh"]["interrupt_exist_connections"])
+	}
+	if byTag["gemini"]["interrupt_exist_connections"] != false {
+		t.Fatalf("gemini interrupt_exist_connections = %v, want false", byTag["gemini"]["interrupt_exist_connections"])
+	}
+	if byTag["auto-gemini"]["interrupt_exist_connections"] != false {
+		t.Fatalf("auto-gemini interrupt_exist_connections = %v, want false", byTag["auto-gemini"]["interrupt_exist_connections"])
 	}
 	if byTag["auto-ssh"]["tolerance_ratio"] != float64(1) {
 		t.Fatalf("auto-ssh tolerance_ratio = %v, want 1", byTag["auto-ssh"]["tolerance_ratio"])

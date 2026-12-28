@@ -112,6 +112,7 @@ type endpoints struct {
 	claudeLoginURL   string
 	geminiURL        string
 	googleTermsURL   string
+	notebookLMURL    string
 	copilotAPIURL    string
 	copilotWebURL    string
 	youtubeRedURL    string
@@ -155,6 +156,7 @@ func defaultEndpoints() endpoints {
 		claudeLoginURL:  "https://claude.ai/login",
 		geminiURL:       "https://gemini.google.com/?hl=en",
 		googleTermsURL:  "https://policies.google.com/terms?hl=en",
+		notebookLMURL:   "https://notebooklm.google.com/",
 		copilotAPIURL:   "https://copilot.microsoft.com/c/api/user",
 		copilotWebURL:   "https://copilot.microsoft.com/",
 		youtubeRedURL:   "https://www.youtube.com/red",
@@ -506,6 +508,14 @@ func probeNodeStage3(mediaCtx context.Context, c Candidate, client *http.Client,
 		triggerSSE()
 	}
 
+	// Share one youtube.com/red fetch using mediaCtx only when both platforms run so neither cancels the other
+	var fetchYT func() youtubeRedSample
+	if opts.HasPlatform("gemini") && opts.HasPlatform("youtube") {
+		fetchYT = sync.OnceValue(func() youtubeRedSample {
+			return sampleYouTubeRed(mediaCtx, client, opts.Timeout, ep)
+		})
+	}
+
 	var wg sync.WaitGroup
 	spawn := func(fn func()) {
 		wg.Add(1)
@@ -548,7 +558,11 @@ func probeNodeStage3(mediaCtx context.Context, c Candidate, client *http.Client,
 	}
 	if opts.HasPlatform("gemini") {
 		spawn(func() {
-			gemini, geminiRegion = probeGemini(mediaCtx, client, opts.Timeout, ep)
+			if fetchYT != nil {
+				gemini, geminiRegion = probeGeminiWithYouTube(mediaCtx, client, opts.Timeout, ep, fetchYT)
+			} else {
+				gemini, geminiRegion = probeGemini(mediaCtx, client, opts.Timeout, ep)
+			}
 			if gemini != "" {
 				triggerSSE()
 			}
@@ -564,7 +578,11 @@ func probeNodeStage3(mediaCtx context.Context, c Candidate, client *http.Client,
 	}
 	if opts.HasPlatform("youtube") {
 		spawn(func() {
-			youTube, youTubeRegion = probeYouTube(mediaCtx, client, opts.Timeout, ep)
+			if fetchYT != nil {
+				youTube, youTubeRegion = evaluateYouTubeSample(fetchYT())
+			} else {
+				youTube, youTubeRegion = probeYouTube(mediaCtx, client, opts.Timeout, ep)
+			}
 		})
 	}
 	if opts.HasPlatform("netflix") {

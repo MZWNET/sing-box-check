@@ -75,7 +75,7 @@ var extraGroupSpecs = []groupSpec{
 		name:                 "gemini",
 		match:                func(n state.EvaluatedNode) bool { return n.Gemini != "" },
 		preferSSE:            true,
-		interruptConnections: true,
+		interruptConnections: false,
 		toleranceRatio:       1,
 	},
 	{

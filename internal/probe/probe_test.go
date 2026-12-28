@@ -689,6 +689,147 @@ func TestProbeUnlock(t *testing.T) {
 		}
 	})
 
+	t.Run("gemini verdicts", func(t *testing.T) {
+		pad := bytes.Repeat([]byte(" "), 320<<10)
+		tests := []struct {
+			name            string
+			geminiBody      string
+			notebookStatus  int
+			notebookLoc     string
+			ytBody          []byte
+			omitYT          bool
+			termsBody       []byte
+			wantGemini      string
+			wantRegion      string
+			checkYTFailAlso bool
+		}{
+			{
+				name:           "supported region from youtube when gemini shell has no region",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusMovedPermanently,
+				notebookLoc:    "/notebook-ok",
+				ytBody:         []byte(`{"gl":"JP"}`),
+				wantGemini:     "GM",
+				wantRegion:     "JP",
+			},
+			{
+				name:           "fail closed when no source yields a country code",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				ytBody:         []byte("<html>no country</html>"),
+				termsBody:      []byte("<html>no country</html>"),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:            "google.cn marker past 256 KiB rejects both gemini and youtube",
+				geminiBody:      "<html>shell</html>",
+				notebookStatus:  http.StatusOK,
+				ytBody:          append(append([]byte(`{"gl":"US"}`), pad...), []byte(`<a href="https://www.google.cn/">ICP</a>`)...),
+				wantGemini:      "",
+				wantRegion:      "",
+				checkYTFailAlso: true,
+			},
+			{
+				name:           "notebooklm unsupported location redirect rejects gemini",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusFound,
+				notebookLoc:    "/notebook-ok?location=unsupported",
+				ytBody:         []byte(`{"countryCode":"SG"}`),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:           "blocked region HK rejected",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				ytBody:         []byte(`{"gl":"HK"}`),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:           "blocked region MO rejected",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				ytBody:         []byte(`{"gl":"MO"}`),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:           "blocked region CN rejected",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				ytBody:         []byte(`{"gl":"CN"}`),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:           "blocked region RU rejected",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				ytBody:         []byte(`{"gl":"RU"}`),
+				wantGemini:     "",
+				wantRegion:     "",
+			},
+			{
+				name:           "google terms intl/en_XX fallback past 256 KiB",
+				geminiBody:     "<html>shell</html>",
+				notebookStatus: http.StatusOK,
+				omitYT:         true,
+				termsBody:      append(append([]byte("<html>"), pad...), []byte(`href="https://about.google/intl/en_TW/how-our-business-works"`)...),
+				wantGemini:     "GM",
+				wantRegion:     "TW",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/gemini":
+						_, _ = w.Write([]byte(tc.geminiBody))
+					case "/notebooklm":
+						if tc.notebookLoc != "" {
+							http.Redirect(w, r, tc.notebookLoc, tc.notebookStatus)
+							return
+						}
+						w.WriteHeader(tc.notebookStatus)
+					case "/notebook-ok":
+						w.WriteHeader(http.StatusOK)
+					case "/yt":
+						_, _ = w.Write(tc.ytBody)
+					case "/terms":
+						_, _ = w.Write(tc.termsBody)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer srv.Close()
+
+				client := newProbeClient(directDial, time.Second)
+				defer closeClient(client)
+				ep := endpoints{
+					geminiURL:      srv.URL + "/gemini",
+					notebookLMURL:  srv.URL + "/notebooklm",
+					googleTermsURL: srv.URL + "/terms",
+				}
+				if !tc.omitYT {
+					ep.youtubeRedURL = srv.URL + "/yt"
+				}
+				got, region := probeGemini(context.Background(), client, time.Second, ep)
+				if got != tc.wantGemini || region != tc.wantRegion {
+					t.Fatalf("probeGemini() = (%q, %q), want (%q, %q)", got, region, tc.wantGemini, tc.wantRegion)
+				}
+				if tc.checkYTFailAlso {
+					yt, ytRegion := probeYouTube(context.Background(), client, time.Second, ep)
+					if yt != "" || ytRegion != "" {
+						t.Fatalf("probeYouTube() = (%q, %q), want empty", yt, ytRegion)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("youtube and tiktok verdicts", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -1815,6 +1956,7 @@ func TestParallelStage3SubProbes(t *testing.T) {
 		}
 	}
 
+	var ytHits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/live":
@@ -1848,6 +1990,7 @@ func TestParallelStage3SubProbes(t *testing.T) {
 			case "/gemini":
 				_, _ = w.Write([]byte(`{"countryCode":"US"}`))
 			case "/yt":
+				ytHits.Add(1)
 				_, _ = w.Write([]byte(`{"countryCode":"JP"}`))
 			case "/tiktok":
 				_, _ = w.Write([]byte(`{"region":"US"}`))
@@ -1903,6 +2046,9 @@ func TestParallelStage3SubProbes(t *testing.T) {
 		t.Fatalf("stage 3 sub-probes took %v, expected parallel overlap well under serial sum", elapsed)
 	}
 	got := results[0]
+	if ytHits.Load() != 1 {
+		t.Fatalf("youtube.com/red hits = %d, want 1", ytHits.Load())
+	}
 	if !got.Alive || got.ExitIP != "203.0.113.9" || got.ExitCountry != "US" || got.CFStatus != state.CFStatusNonCF || got.CFCountry != "US" || got.IPRiskPercent != -1 ||
 		got.OpenAI != "GPT⁺" || got.Claude != "CL" || got.Gemini != "GM" || got.GeminiRegion != "US" || !got.Copilot ||
 		got.YouTube != "YT" || got.YouTubeRegion != "JP" || got.Netflix != "NF" || !got.Disney || got.TikTokRegion != "US" || !got.SSE {

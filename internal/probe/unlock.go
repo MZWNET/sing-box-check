@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const unlockBodyLimit = 256 << 10
+const (
+	unlockBodyLimit     = 256 << 10
+	googleHTMLBodyLimit = 2 << 20
+)
 
 var (
 	geminiRegionREs = []*regexp.Regexp{
@@ -21,6 +24,7 @@ var (
 	googleTermsRegionREs = []*regexp.Regexp{
 		regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`),
 		regexp.MustCompile(`gl=([A-Z]{2})`),
+		regexp.MustCompile(`/intl/[A-Za-z-]+_([A-Za-z]{2})/`),
 	}
 	youtubeRegionREs = []*regexp.Regexp{
 		regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`),
@@ -28,6 +32,12 @@ var (
 	}
 	tiktokRegionREs = []*regexp.Regexp{
 		regexp.MustCompile(`"region"\s*:\s*"([A-Z]{2})"`),
+	}
+
+	// Regions unsupported across the shared gemini group (Gemini, Antigravity, Gemini API, and NotebookLM)
+	geminiBlockedRegions = map[string]bool{
+		"AF": true, "BY": true, "CN": true, "CU": true, "HK": true,
+		"IR": true, "KP": true, "MO": true, "RU": true, "SY": true,
 	}
 
 	claudeBlockedRegions = map[string]bool{
@@ -158,29 +168,98 @@ func probeClaude(ctx context.Context, client *http.Client, timeout time.Duration
 }
 
 func probeGemini(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) (string, string) {
+	return probeGeminiWithYouTube(ctx, client, timeout, ep, nil)
+}
+
+func probeGeminiWithYouTube(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints, fetchYT func() youtubeRedSample) (string, string) {
 	if ep.geminiURL == "" {
 		return "", ""
 	}
-	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, unlockBodyLimit)
-	if err != nil || status != http.StatusOK {
-		return "", ""
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+
+	var (
+		notebookOK = true
+		ytOK       = true
+		ytRegion   string
+		wg         sync.WaitGroup
+	)
+	if ep.notebookLMURL != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			notebookOK = checkNotebookLM(subCtx, client, timeout, ep.notebookLMURL)
+			if !notebookOK {
+				subCancel()
+			}
+		}()
 	}
-	text := string(body)
-	if containsAnyFold(text, "not available in your country", "isn't currently supported in your country", "gemini isn't available") {
+	if ep.youtubeRedURL != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var yt youtubeRedSample
+			if fetchYT != nil {
+				yt = fetchYT()
+			} else {
+				yt = sampleYouTubeRed(subCtx, client, timeout, ep)
+			}
+			ytOK = yt.ok && !yt.isGoogleCN
+			ytRegion = yt.region
+			if !ytOK {
+				subCancel()
+			}
+		}()
+	}
+
+	geminiOK := false
+	var geminiRegion string
+	status, resp, body, err := doGETWithTimeout(subCtx, client, timeout, ep.geminiURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, unlockBodyLimit)
+	if err == nil && status == http.StatusOK && !isGeminiUnsupportedRedirect(resp) &&
+		!containsAnyFoldBytes(body, "not available in your country", "isn't currently supported in your country", "gemini isn't available") {
+		geminiOK = true
+		geminiRegion = firstMatchCountryBytes(body, geminiRegionREs)
+	} else {
+		subCancel()
+	}
+
+	wg.Wait()
+	if !geminiOK || !notebookOK || !ytOK {
 		return "", ""
 	}
 
-	region := firstMatchCountry(text, geminiRegionREs)
+	region := geminiRegion
+	if region == "" {
+		region = ytRegion
+	}
 	if region == "" && ep.googleTermsURL != "" {
-		tStatus, _, tBody, tErr := doGETWithTimeout(ctx, client, timeout, ep.googleTermsURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, defaultBodyLimit)
+		tStatus, _, tBody, tErr := doGETWithTimeout(ctx, client, timeout, ep.googleTermsURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, googleHTMLBodyLimit)
 		if tErr == nil && tStatus == http.StatusOK {
-			region = firstMatchCountry(string(tBody), googleTermsRegionREs)
+			region = firstMatchCountryBytes(tBody, googleTermsRegionREs)
 		}
 	}
-	if region == "CN" {
+	if region == "" || geminiBlockedRegions[region] {
 		return "", ""
 	}
 	return "GM", region
+}
+
+func checkNotebookLM(ctx context.Context, client *http.Client, timeout time.Duration, notebookLMURL string) bool {
+	status, resp, body, err := doGETWithTimeout(ctx, client, timeout, notebookLMURL, map[string]string{"Accept-Language": "en-US,en;q=0.9"}, geoBodyLimit)
+	if err != nil || status != http.StatusOK || isGeminiUnsupportedRedirect(resp) {
+		return false
+	}
+	return !containsAnyFoldBytes(body, "not available in your country", "isn't currently supported in your country", "location=unsupported")
+}
+
+func isGeminiUnsupportedRedirect(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return false
+	}
+	u := resp.Request.URL
+	return containsAnyFold(u.Path, "/faq", "app-unavailable", "/unavailable") ||
+		containsAnyFold(u.RawQuery, "location=unsupported")
 }
 
 func probeCopilot(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) bool {
@@ -209,27 +288,47 @@ func isCNBingRedirect(resp *http.Response) bool {
 	return resp != nil && resp.Request != nil && strings.Contains(strings.ToLower(resp.Request.URL.Host), "cn.bing.com")
 }
 
-func probeYouTube(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) (string, string) {
+type youtubeRedSample struct {
+	ok             bool
+	isGoogleCN     bool
+	premiumBlocked bool
+	region         string
+}
+
+func sampleYouTubeRed(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) youtubeRedSample {
 	if ep.youtubeRedURL == "" {
-		return "", ""
+		return youtubeRedSample{}
 	}
 	headers := map[string]string{
 		"Accept-Language": "en-US,en;q=0.9",
 		"Cookie":          "CONSENT=YES+cb.20210328-17-p0.en+FX+417",
 	}
-	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.youtubeRedURL, headers, unlockBodyLimit)
+	status, _, body, err := doGETWithTimeout(ctx, client, timeout, ep.youtubeRedURL, headers, googleHTMLBodyLimit)
 	if err != nil || status != http.StatusOK {
+		return youtubeRedSample{}
+	}
+	region := firstMatchCountryBytes(body, youtubeRegionREs)
+	isCN := containsAnyFoldBytes(body, "www.google.cn") || region == "CN"
+	if isCN {
+		region = "CN"
+	}
+	return youtubeRedSample{
+		ok:             true,
+		isGoogleCN:     isCN,
+		premiumBlocked: containsAnyFoldBytes(body, "premium is not available"),
+		region:         region,
+	}
+}
+
+func evaluateYouTubeSample(s youtubeRedSample) (string, string) {
+	if !s.ok || s.isGoogleCN || s.premiumBlocked {
 		return "", ""
 	}
-	text := string(body)
-	if containsAnyFold(text, "www.google.cn", "premium is not available") {
-		return "", ""
-	}
-	region := firstMatchCountry(text, youtubeRegionREs)
-	if region == "CN" {
-		return "", ""
-	}
-	return "YT", region
+	return "YT", s.region
+}
+
+func probeYouTube(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) (string, string) {
+	return evaluateYouTubeSample(sampleYouTubeRed(ctx, client, timeout, ep))
 }
 
 func probeNetflix(ctx context.Context, client *http.Client, timeout time.Duration, ep endpoints) string {
@@ -362,6 +461,14 @@ func isCFChallenge(resp *http.Response, body []byte) bool {
 }
 
 func containsAnyFold(haystack string, needles ...string) bool {
+	return containsAnyFoldText(haystack, needles...)
+}
+
+func containsAnyFoldBytes(haystack []byte, needles ...string) bool {
+	return containsAnyFoldText(haystack, needles...)
+}
+
+func containsAnyFoldText[T ~string | ~[]byte](haystack T, needles ...string) bool {
 	for _, needle := range needles {
 		if containsFoldASCII(haystack, needle) {
 			return true
@@ -370,7 +477,7 @@ func containsAnyFold(haystack string, needles ...string) bool {
 	return false
 }
 
-func containsFoldASCII(haystack, needle string) bool {
+func containsFoldASCII[T ~string | ~[]byte](haystack T, needle string) bool {
 	if len(needle) == 0 {
 		return true
 	}
@@ -409,6 +516,18 @@ func firstMatchCountry(body string, patterns []*regexp.Regexp) string {
 		matches := re.FindStringSubmatch(body)
 		if len(matches) >= 2 {
 			if code := normalizeCountry(matches[1]); code != "" {
+				return code
+			}
+		}
+	}
+	return ""
+}
+
+func firstMatchCountryBytes(body []byte, patterns []*regexp.Regexp) string {
+	for _, re := range patterns {
+		matches := re.FindSubmatch(body)
+		if len(matches) >= 2 {
+			if code := normalizeCountry(string(matches[1])); code != "" {
 				return code
 			}
 		}
