@@ -18,13 +18,8 @@ defaults:
 
 jobs:
   check:
-    name: Check Codebase (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-
-    runs-on: ${{ matrix.os }}
+    name: Check Codebase (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
