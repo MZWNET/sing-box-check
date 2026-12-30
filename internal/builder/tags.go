@@ -9,7 +9,7 @@ import (
 	"github.com/mzwing/sing-box-check/internal/state"
 )
 
-func assignTags(nodes []state.EvaluatedNode, reserved map[string]bool) ([]string, error) {
+func assignTags(nodes []state.EvaluatedNode, reserved, detourTargets map[string]bool) ([]string, error) {
 	used := make(map[string]bool, len(reserved)+len(nodes))
 	for tag := range reserved {
 		used[tag] = true
@@ -17,9 +17,9 @@ func assignTags(nodes []state.EvaluatedNode, reserved map[string]bool) ([]string
 
 	tags := make([]string, len(nodes))
 
-	// Reserve self-singbox tags first so formatted tags never force a suffix on them.
+	// Reserve detour-referenced base tags verbatim so every detour chain stays intact.
 	for i, node := range nodes {
-		if node.Origin != state.OriginSelfSingBox {
+		if !detourTargets[node.BaseTag] {
 			continue
 		}
 		if node.BaseTag == "" {
@@ -31,14 +31,15 @@ func assignTags(nodes []state.EvaluatedNode, reserved map[string]bool) ([]string
 	countrySeq := assignCountrySequences(nodes)
 
 	for i, node := range nodes {
-		switch node.Origin {
-		case state.OriginSelfSingBox:
+		if tags[i] != "" {
 			continue
-		case state.OriginSelfClash:
+		}
+		switch node.Origin {
+		case state.OriginSelf:
 			if node.BaseTag == "" {
 				return nil, fmt.Errorf("node %d: empty base_tag for origin %s", i, node.Origin)
 			}
-			tags[i] = assignUniqueTag(formatSelfClashTag(node), used)
+			tags[i] = assignUniqueTag(formatSelfTag(node), used)
 		case state.OriginSubscription:
 			tags[i] = assignUniqueTag(formatSubscriptionTag(node, countrySeq[i]), used)
 		default:
@@ -96,7 +97,7 @@ func effectiveRTTMs(node state.EvaluatedNode) int64 {
 	return math.MaxInt64
 }
 
-func formatSelfClashTag(node state.EvaluatedNode) string {
+func formatSelfTag(node state.EvaluatedNode) string {
 	parts := make([]string, 0, 12)
 	parts = append(parts, node.BaseTag, formatGeoTag(node))
 	parts = append(parts, formatBadges(node)...)

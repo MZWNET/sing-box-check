@@ -186,7 +186,7 @@ func buildSingleGroup(spec groupSpec, taggedNodes []taggedNode, hasAutoProxy boo
 
 	for _, entry := range matched {
 		selectable = append(selectable, entry.tag)
-		if !isRaceable(entry.tag, noURLTest) {
+		if !isNodeRaceable(entry.tag, entry.node.BaseTag, noURLTest) {
 			continue
 		}
 		raceable = append(raceable, entry.tag)
@@ -254,11 +254,11 @@ func matchEntries(spec groupSpec, taggedNodes []taggedNode) []taggedNode {
 	return matched
 }
 
-func isRaceable(tag string, noURLTest map[string]bool) bool {
-	if tag == "direct" || tag == "block" {
+func isNodeRaceable(tag, baseTag string, noURLTest map[string]bool) bool {
+	if tag == "direct" || tag == "block" || baseTag == "direct" || baseTag == "block" {
 		return false
 	}
-	return !noURLTest[tag]
+	return !noURLTest[tag] && (baseTag == "" || !noURLTest[baseTag])
 }
 
 func marshalOutbound(v any) (json.RawMessage, error) {

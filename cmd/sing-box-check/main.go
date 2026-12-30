@@ -58,15 +58,14 @@ func (f *csvListFlag) Set(val string) error {
 }
 
 type checkOptions struct {
-	configPath       string
-	subsConfigPath   string
-	selfClashPaths   stringListFlag
-	selfSingBoxPaths stringListFlag
-	statePath        string
-	entryGeoDB       string
-	singBoxBin       string
-	clash2SingBoxBin string
-	progressMode     ui.Mode
+	configPath      string
+	subsConfigPath  string
+	selfPaths       stringListFlag
+	statePath       string
+	entryGeoDB      string
+	singBoxBin      string
+	uniConverterBin string
+	progressMode    ui.Mode
 }
 
 type buildOptions struct {
@@ -145,12 +144,11 @@ func parseCheckFlags(args []string, stderr io.Writer) (checkOptions, error) {
 	fs.StringVar(&opts.configPath, "c", "", "checker YAML config path")
 	fs.StringVar(&opts.configPath, "config", "", "checker YAML config path")
 	fs.StringVar(&opts.subsConfigPath, "subs-config", "", "subscriptions YAML config path")
-	fs.Var(&opts.selfClashPaths, "self-clash", "self-hosted Clash YAML path (repeatable)")
-	fs.Var(&opts.selfSingBoxPaths, "self-singbox", "self-hosted sing-box JSON fragment path (repeatable)")
+	fs.Var(&opts.selfPaths, "self", "self-hosted proxy config path (repeatable)")
 	fs.StringVar(&opts.statePath, "state", "", "output check state JSON path")
 	fs.StringVar(&opts.entryGeoDB, "entry-geo-db", "", "optional MMDB path for entry geo lookup")
 	fs.StringVar(&opts.singBoxBin, "sing-box-bin", "sing-box", "sing-box executable path")
-	fs.StringVar(&opts.clash2SingBoxBin, "clash2sing-box-bin", "clash2sing-box", "clash2sing-box executable path")
+	fs.StringVar(&opts.uniConverterBin, "uniconverter-bin", "uniconverter", "uniconverter executable path")
 	fs.StringVar(&progressRaw, "progress", string(ui.ModeAuto), "progress output mode (auto, tty, plain, none)")
 	if err := fs.Parse(args); err != nil {
 		return checkOptions{}, err
@@ -227,11 +225,10 @@ func runCheck(ctx context.Context, opts checkOptions, stdout, stderr io.Writer) 
 	res, err := ingest.Run(ctx, ingest.Options{
 		SubURLCandidates:    subCandidates,
 		SubFetchConcurrency: min(cfg.Concurrent, 16),
-		SelfClashPaths:      opts.selfClashPaths,
-		SelfSingBoxPaths:    opts.selfSingBoxPaths,
+		SelfPaths:           opts.selfPaths,
 		PreviousState:       prevState,
 		EntryGeoDB:          opts.entryGeoDB,
-		Clash2SingBoxBin:    opts.clash2SingBoxBin,
+		UniConverterBin:     opts.uniConverterBin,
 		SubFetchTimeout:     cfg.SubFetchTimeout(),
 		SubFetchRetries:     cfg.SubFetchRetries,
 		OnProgress: func(ev ingest.ProgressEvent) {

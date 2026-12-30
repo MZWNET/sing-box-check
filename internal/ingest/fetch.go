@@ -110,28 +110,30 @@ func isRetryableStatus(code int) bool {
 		code >= http.StatusInternalServerError
 }
 
-func fetchSlot(ctx context.Context, client *http.Client, candidates []string, retries int, backoff func(int) time.Duration) (string, int64, parsedPayload, error) {
+type payloadConverter func(context.Context, []byte) ([]byte, error)
+
+func fetchSlot(ctx context.Context, client *http.Client, candidates []string, retries int, backoff func(int) time.Duration, convert payloadConverter) (string, int64, []byte, error) {
 	if len(candidates) == 0 {
-		return "", 0, parsedPayload{}, errors.New("no candidate subscription URLs")
+		return "", 0, nil, errors.New("no candidate subscription URLs")
 	}
 	var errs []error
 	for _, rawURL := range candidates {
 		if ctx.Err() != nil {
-			return "", 0, parsedPayload{}, ctx.Err()
+			return "", 0, nil, ctx.Err()
 		}
-		body, parsed, err := fetchURL(ctx, client, rawURL, retries, backoff)
+		rawSize, converted, err := fetchURL(ctx, client, rawURL, retries, backoff, convert)
 		if err == nil {
-			return rawURL, int64(len(body)), parsed, nil
+			return rawURL, rawSize, converted, nil
 		}
 		errs = append(errs, err)
 	}
 	if len(errs) == 1 {
-		return "", 0, parsedPayload{}, errs[0]
+		return "", 0, nil, errs[0]
 	}
-	return "", 0, parsedPayload{}, errors.Join(errs...)
+	return "", 0, nil, errors.Join(errs...)
 }
 
-func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries int, backoff func(int) time.Duration) ([]byte, parsedPayload, error) {
+func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries int, backoff func(int) time.Duration, convert payloadConverter) (int64, []byte, error) {
 	if retries < 0 {
 		retries = 0
 	}
@@ -148,7 +150,7 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries i
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, parsedPayload{}, ctx.Err()
+				return 0, nil, ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -158,33 +160,34 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, retries i
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
-				return nil, parsedPayload{}, lastErr
+				return 0, nil, lastErr
 			}
 			switch failure {
 			case fetchFailureTransport:
 				if transportRetries >= maxTransportRetries {
-					return nil, parsedPayload{}, lastErr
+					return 0, nil, lastErr
 				}
 				transportRetries++
 			case fetchFailureResponse:
 			default:
-				return nil, parsedPayload{}, lastErr
+				return 0, nil, lastErr
 			}
 			continue
 		}
 
-		parsed, err := parseSubscriptionPayload(body)
+		converted, err := convert(ctx, body)
 		if err != nil {
-			// Some CDNs return an HTTP 200 HTML landing page for unrecognized User-Agents
-			lastErr = fmt.Errorf("fetch %s: %w", redactURL(rawURL), err)
-			if ctx.Err() != nil {
-				return nil, parsedPayload{}, lastErr
+			// Some CDNs return an HTTP 200 HTML landing page for unrecognized User-Agents.
+			wrapped := fmt.Errorf("fetch %s: %w", redactURL(rawURL), err)
+			if ctx.Err() != nil || errors.Is(err, errPermanentConvert) {
+				return 0, nil, wrapped
 			}
+			lastErr = wrapped
 			continue
 		}
-		return body, parsed, nil
+		return int64(len(body)), converted, nil
 	}
-	return nil, parsedPayload{}, lastErr
+	return 0, nil, lastErr
 }
 
 func fetchOnce(ctx context.Context, client *http.Client, rawURL, userAgent string) ([]byte, fetchFailure, error) {

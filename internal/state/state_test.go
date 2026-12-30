@@ -46,7 +46,7 @@ func TestSaveAndLoad(t *testing.T) {
 				SSE:           true,
 			},
 			{
-				Origin:        OriginSelfSingBox,
+				Origin:        OriginSelf,
 				Kind:          KindEndpoint,
 				BaseTag:       "unknown-risk",
 				RawJSON:       json.RawMessage(`{"tag":"unknown-risk","type":"wireguard"}`),
@@ -85,6 +85,31 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	if !reflect.DeepEqual(compactFile(t, got), compactFile(t, in)) {
 		t.Errorf("Load() mismatch:\ngot:  %+v\nwant: %+v", got, in)
+	}
+}
+
+func TestLoadNormalizesLegacySelfOrigins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-state.json")
+	payload := `{
+  "checked_at": "2026-12-22T03:25:00Z",
+  "nodes": [
+    {"origin": "self-clash", "kind": "outbound", "base_tag": "a", "raw_json": {"tag":"a","type":"ss"}},
+    {"origin": "self-singbox", "kind": "outbound", "base_tag": "b", "raw_json": {"tag":"b","type":"naive"}},
+    {"origin": "subscription", "kind": "outbound", "base_tag": "c", "raw_json": {"tag":"c","type":"vless"}}
+  ]
+}`
+	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	want := []string{OriginSelf, OriginSelf, OriginSubscription}
+	for i, wantOrigin := range want {
+		if got.Nodes[i].Origin != wantOrigin {
+			t.Errorf("Nodes[%d].Origin = %q, want %q", i, got.Nodes[i].Origin, wantOrigin)
+		}
 	}
 }
 

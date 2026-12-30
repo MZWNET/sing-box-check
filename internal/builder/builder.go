@@ -38,6 +38,12 @@ type passthroughFragment struct {
 	endpoints []passthroughItem
 }
 
+type parsedNode struct {
+	kind      string
+	obj       map[string]json.RawMessage
+	detourRef string
+}
+
 // Build constructs sing-box selectors, Hiddify balancers, formatted nodes, passthrough entries, and referenced detour outbounds from evaluated state.
 func Build(st state.File, opts Options) (Output, error) {
 	passthrough, err := loadPassthroughs(opts.PassthroughPaths)
@@ -46,14 +52,55 @@ func Build(st state.File, opts Options) (Output, error) {
 	}
 
 	reserved := make(map[string]bool, len(passthrough.outbounds)+len(passthrough.endpoints))
+	detourTargets := make(map[string]bool)
 	for _, item := range passthrough.outbounds {
 		reserved[item.tag] = true
+		if item.detourRef != "" {
+			detourTargets[item.detourRef] = true
+		}
 	}
 	for _, item := range passthrough.endpoints {
 		reserved[item.tag] = true
+		if item.detourRef != "" {
+			detourTargets[item.detourRef] = true
+		}
 	}
 
-	finalTags, err := assignTags(st.Nodes, reserved)
+	parsedNodes := make([]parsedNode, len(st.Nodes))
+	for i, node := range st.Nodes {
+		kind := node.Kind
+		if kind == "" {
+			kind = state.KindOutbound
+		}
+		if kind != state.KindOutbound && kind != state.KindEndpoint {
+			return Output{}, fmt.Errorf("node %d (%s): unknown kind %q", i, node.BaseTag, node.Kind)
+		}
+		obj, err := parseJSONObject(node.RawJSON)
+		if err != nil {
+			return Output{}, fmt.Errorf("node %d (%s): %w", i, node.BaseTag, err)
+		}
+		if node.DetourTag != "" {
+			detourTargets[node.DetourTag] = true
+		}
+		detourRef, err := optionalStringField(obj, "detour")
+		if err != nil {
+			return Output{}, fmt.Errorf("node %d (%s): %w", i, node.BaseTag, err)
+		}
+		if detourRef != "" {
+			detourTargets[detourRef] = true
+		}
+		parsedNodes[i] = parsedNode{kind: kind, obj: obj, detourRef: detourRef}
+	}
+
+	validatedDetours, detourRefsFromAux, err := validateDetours(st.DetourOutbounds)
+	if err != nil {
+		return Output{}, err
+	}
+	for _, ref := range detourRefsFromAux {
+		detourTargets[ref] = true
+	}
+
+	finalTags, err := assignTags(st.Nodes, reserved, detourTargets)
 	if err != nil {
 		return Output{}, err
 	}
@@ -72,31 +119,19 @@ func Build(st state.File, opts Options) (Output, error) {
 
 	for i, node := range st.Nodes {
 		tag := finalTags[i]
-		kind := node.Kind
-		if kind == "" {
-			kind = state.KindOutbound
-		}
-		if kind != state.KindOutbound && kind != state.KindEndpoint {
-			return Output{}, fmt.Errorf("node %d (%s): unknown kind %q", i, tag, node.Kind)
-		}
-
-		obj, err := parseJSONObject(node.RawJSON)
-		if err != nil {
-			return Output{}, fmt.Errorf("node %d (%s): %w", i, tag, err)
-		}
+		pn := parsedNodes[i]
 
 		if node.DetourTag != "" {
 			neededDetours[node.DetourTag] = true
 		}
-		if ref, err := optionalStringField(obj, "detour"); err != nil {
-			return Output{}, fmt.Errorf("node %d (%s): %w", i, tag, err)
-		} else if ref != "" {
-			neededDetours[ref] = true
+		if pn.detourRef != "" {
+			neededDetours[pn.detourRef] = true
 		}
 
 		changed := false
 		raw := node.RawJSON
-		if kind == state.KindOutbound {
+		obj := pn.obj
+		if pn.kind == state.KindOutbound {
 			pinned, vmessChanged, err := singbox.PinLegacyVMessTCP(raw)
 			if err != nil {
 				return Output{}, fmt.Errorf("node %d (%s): %w", i, tag, err)
@@ -132,11 +167,11 @@ func Build(st state.File, opts Options) (Output, error) {
 
 		taggedNodes[i] = taggedNode{tag: tag, node: node}
 		allSelectable = append(allSelectable, tag)
-		if isRaceable(tag, noURLTest) {
+		if isNodeRaceable(tag, node.BaseTag, noURLTest) {
 			allRaceable = append(allRaceable, tag)
 		}
 
-		if kind == state.KindEndpoint {
+		if pn.kind == state.KindEndpoint {
 			nodeEndpoints = append(nodeEndpoints, raw)
 		} else {
 			nodeOutbounds = append(nodeOutbounds, raw)
@@ -150,7 +185,7 @@ func Build(st state.File, opts Options) (Output, error) {
 		}
 		passthroughOutbounds = append(passthroughOutbounds, item.raw)
 		allSelectable = append(allSelectable, item.tag)
-		if isRaceable(item.tag, noURLTest) {
+		if isNodeRaceable(item.tag, "", noURLTest) {
 			allRaceable = append(allRaceable, item.tag)
 		}
 	}
@@ -162,15 +197,12 @@ func Build(st state.File, opts Options) (Output, error) {
 		}
 		passthroughEndpoints = append(passthroughEndpoints, item.raw)
 		allSelectable = append(allSelectable, item.tag)
-		if isRaceable(item.tag, noURLTest) {
+		if isNodeRaceable(item.tag, "", noURLTest) {
 			allRaceable = append(allRaceable, item.tag)
 		}
 	}
 
-	detours, err := retainDetours(st.DetourOutbounds, neededDetours)
-	if err != nil {
-		return Output{}, err
-	}
+	detours := singbox.PruneDetours(validatedDetours, neededDetours)
 
 	groups, err := buildGroupOutbounds(taggedNodes, allSelectable, allRaceable, noURLTest)
 	if err != nil {
@@ -268,35 +300,40 @@ func extractTaggedItems(top map[string]json.RawMessage, field string, seen map[s
 	return items, nil
 }
 
-func retainDetours(rawDetours []json.RawMessage, initialNeeded map[string]bool) ([]json.RawMessage, error) {
-	if len(rawDetours) == 0 || len(initialNeeded) == 0 {
-		return nil, nil
+func validateDetours(rawDetours []json.RawMessage) ([]json.RawMessage, []string, error) {
+	if len(rawDetours) == 0 {
+		return nil, nil, nil
 	}
 
 	seen := make(map[string]bool, len(rawDetours))
 	validated := make([]json.RawMessage, 0, len(rawDetours))
+	var refs []string
 	for i, raw := range rawDetours {
 		obj, err := parseJSONObject(raw)
 		if err != nil {
-			return nil, fmt.Errorf("detour outbound %d: %w", i, err)
+			return nil, nil, fmt.Errorf("detour outbound %d: %w", i, err)
 		}
 		tag, err := optionalStringField(obj, "tag")
 		if err != nil {
-			return nil, fmt.Errorf("detour outbound %d: %w", i, err)
+			return nil, nil, fmt.Errorf("detour outbound %d: %w", i, err)
 		}
 		if tag == "" {
-			return nil, fmt.Errorf("detour outbound %d: missing string tag", i)
+			return nil, nil, fmt.Errorf("detour outbound %d: missing string tag", i)
 		}
 		if seen[tag] {
 			continue
 		}
 		seen[tag] = true
-		if _, err := optionalStringField(obj, "detour"); err != nil {
-			return nil, fmt.Errorf("detour outbound %s: %w", tag, err)
+		ref, err := optionalStringField(obj, "detour")
+		if err != nil {
+			return nil, nil, fmt.Errorf("detour outbound %s: %w", tag, err)
+		}
+		if ref != "" {
+			refs = append(refs, ref)
 		}
 		pinned, changed, err := singbox.PinLegacyVMessTCP(raw)
 		if err != nil {
-			return nil, fmt.Errorf("detour outbound %s: %w", tag, err)
+			return nil, nil, fmt.Errorf("detour outbound %s: %w", tag, err)
 		}
 		if changed {
 			raw = pinned
@@ -304,7 +341,7 @@ func retainDetours(rawDetours []json.RawMessage, initialNeeded map[string]bool) 
 		validated = append(validated, raw)
 	}
 
-	return singbox.PruneDetours(validated, initialNeeded), nil
+	return validated, refs, nil
 }
 
 func parseJSONObject(raw json.RawMessage) (map[string]json.RawMessage, error) {

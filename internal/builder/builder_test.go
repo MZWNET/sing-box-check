@@ -110,8 +110,8 @@ func TestAssignTagsOriginsSortingAndCollisions(t *testing.T) {
 			ColdRTTMs:   40,
 		},
 		{
-			Origin:        state.OriginSelfClash,
-			BaseTag:       "my-clash",
+			Origin:        state.OriginSelf,
+			BaseTag:       "my-self",
 			ExitCountry:   "JP",
 			CFStatus:      state.CFStatusSame,
 			SpeedKBps:     99999,
@@ -122,37 +122,40 @@ func TestAssignTagsOriginsSortingAndCollisions(t *testing.T) {
 			EntryCountry:  "hk",
 		},
 		{
-			Origin:      state.OriginSelfSingBox,
-			BaseTag:     "keep-exact-tag",
+			Origin:      state.OriginSelf,
+			BaseTag:     "keep-detour-tag",
 			ExitCountry: "US",
 			CFStatus:    state.CFStatusNonCF,
 			OpenAI:      "GPT⁺",
 		},
 		{
-			Origin:      state.OriginSelfClash,
+			Origin:      state.OriginSelf,
 			BaseTag:     "dup",
 			ExitCountry: "SG",
 			CFStatus:    state.CFStatusNonCF,
 		},
 		{
-			Origin:      state.OriginSelfClash,
+			Origin:      state.OriginSelf,
 			BaseTag:     "dup",
 			ExitCountry: "SG",
 			CFStatus:    state.CFStatusNonCF,
 		},
 		{
-			Origin:  state.OriginSelfSingBox,
+			Origin:  state.OriginSelf,
 			BaseTag: "dup|🇸🇬SG²",
 		},
 		{
-			Origin:      state.OriginSelfClash,
+			Origin:      state.OriginSelf,
 			BaseTag:     "dup",
 			ExitCountry: "SG",
 			CFStatus:    state.CFStatusNonCF,
 		},
 	}
 
-	got, err := assignTags(nodes, map[string]bool{"warp": true})
+	got, err := assignTags(nodes, map[string]bool{"warp": true}, map[string]bool{
+		"keep-detour-tag": true,
+		"dup|🇸🇬SG²":       true,
+	})
 	if err != nil {
 		t.Fatalf("assignTags() error = %v", err)
 	}
@@ -161,8 +164,8 @@ func TestAssignTagsOriginsSortingAndCollisions(t *testing.T) {
 		"🇭🇰HK²_3|2.0MB/s|GM|YT-US",
 		"🇭🇰HK²_2|10.0MB/s|12%|GPT⁺|CL|GM-SG|CP|SSE|YT|NF|D+|TK-TW|SSH|IN-CN",
 		"🇭🇰HK²_1|10.0MB/s|0%",
-		"my-clash|🇯🇵JP¹⁺|GPT|SSE|SSH",
-		"keep-exact-tag",
+		"my-self|🇯🇵JP¹⁺|GPT|SSE|SSH",
+		"keep-detour-tag",
 		"dup|🇸🇬SG²_2",
 		"dup|🇸🇬SG²_3",
 		"dup|🇸🇬SG²",
@@ -194,7 +197,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 	st := state.File{
 		Nodes: []state.EvaluatedNode{
 			{
-				Origin:        state.OriginSelfSingBox,
+				Origin:        state.OriginSelf,
 				Kind:          state.KindOutbound,
 				BaseTag:       "self-ai-sse",
 				RawJSON:       json.RawMessage(`{"type":"vless","tag":"self-ai-sse","server":"a.example","server_port":443,"detour":"detour-used"}`),
@@ -206,6 +209,24 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 				SSE:           true,
 				SSH:           true,
 				Netflix:       "NF",
+			},
+			{
+				Origin:        state.OriginSelf,
+				Kind:          state.KindOutbound,
+				BaseTag:       "self-relay",
+				RawJSON:       json.RawMessage(`{"type":"trojan","tag":"self-relay","server":"relay.example","server_port":443}`),
+				ExitCountry:   "HK",
+				CFStatus:      state.CFStatusNonCF,
+				IPRiskPercent: -1,
+			},
+			{
+				Origin:        state.OriginSelf,
+				Kind:          state.KindOutbound,
+				BaseTag:       "self-aux-target",
+				RawJSON:       json.RawMessage(`{"type":"trojan","tag":"self-aux-target","server":"aux-target.example","server_port":443}`),
+				ExitCountry:   "HK",
+				CFStatus:      state.CFStatusNonCF,
+				IPRiskPercent: -1,
 			},
 			{
 				Origin:        state.OriginSubscription,
@@ -226,7 +247,8 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 				Origin:        state.OriginSubscription,
 				Kind:          state.KindOutbound,
 				BaseTag:       "sub-openai-basic",
-				RawJSON:       json.RawMessage(`{"type":"vmess","tag":"sub-openai-basic","server":"c.example","server_port":443,"alter_id":0}`),
+				RawJSON:       json.RawMessage(`{"type":"vmess","tag":"sub-openai-basic","server":"c.example","server_port":443,"alter_id":0,"detour":"self-relay"}`),
+				DetourTag:     "self-relay",
 				ExitCountry:   "HK",
 				CFStatus:      state.CFStatusNonCF,
 				SpeedKBps:     4096,
@@ -238,7 +260,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 				Disney:        true,
 			},
 			{
-				Origin:        state.OriginSelfSingBox,
+				Origin:        state.OriginSelf,
 				Kind:          state.KindOutbound,
 				BaseTag:       "manual-only",
 				RawJSON:       json.RawMessage(`{"type":"trojan","tag":"manual-only","server":"d.example","server_port":443}`),
@@ -250,7 +272,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 				SSH:           true,
 			},
 			{
-				Origin:  state.OriginSelfSingBox,
+				Origin:  state.OriginSelf,
 				Kind:    state.KindOutbound,
 				BaseTag: "direct",
 				RawJSON: json.RawMessage(`{"type":"direct","tag":"direct"}`),
@@ -259,7 +281,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 		DetourOutbounds: []json.RawMessage{
 			json.RawMessage(`{"type":"shadowtls","tag":"detour-used","server":"s1.example","server_port":443,"detour":"detour-chain"}`),
 			json.RawMessage(`{"type":"shadowtls","tag":"detour-used","server":"dup.example","server_port":443}`),
-			json.RawMessage(`{"type":"shadowtls","tag":"detour-chain","server":"s2.example","server_port":443}`),
+			json.RawMessage(`{"type":"shadowtls","tag":"detour-chain","server":"s2.example","server_port":443,"detour":"self-aux-target"}`),
 			json.RawMessage(`{"type":"shadowtls","tag":"detour-warp","server":"s3.example","server_port":443}`),
 			json.RawMessage(`{"type":"shadowtls","tag":"detour-unused","server":"unused.example","server_port":443}`),
 		},
@@ -299,9 +321,12 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 		}
 	}
 
-	// Verify warp and manual-only appear in proxy selector, never in any auto-* balancer.
+	selfAITag := "self-ai-sse|🇺🇸US²|GPT⁺|SSE|NF|SSH"
+	manualOnlyTag := "manual-only|🇸🇬SG²|GPT⁺|SSE|SSH"
+
+	// Verify warp and manual-only (matched by base tag) appear in proxy selector, never in any auto-* balancer.
 	proxyOut := stringSlice(t, byTag["proxy"], "outbounds")
-	for _, must := range []string{"auto-proxy", "self-ai-sse", "manual-only", "warp"} {
+	for _, must := range []string{"auto-proxy", selfAITag, "self-relay", manualOnlyTag, "warp"} {
 		if !contains(proxyOut, must) {
 			t.Fatalf("proxy selector outbounds %v missing %q", proxyOut, must)
 		}
@@ -311,7 +336,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 			continue
 		}
 		members := stringSlice(t, obj, "outbounds")
-		for _, excluded := range []string{"warp", "manual-only", "direct", "block"} {
+		for _, excluded := range []string{"warp", manualOnlyTag, "manual-only", "direct", "block"} {
 			if contains(members, excluded) {
 				t.Fatalf("balancer %s unexpectedly contains %q: %v", tag, excluded, members)
 			}
@@ -322,13 +347,13 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 	jpSubTag := "🇯🇵JP²_1|5.0MB/s|GPT⁺|CL|GM|NF⁻"
 	hkSubTag := "🇭🇰HK²_1|4.0MB/s|GPT|CLˀ|YT|D+"
 	openaiSel := stringSlice(t, byTag["openai"], "outbounds")
-	wantOpenAISel := []string{"auto-openai", "self-ai-sse", jpSubTag, "manual-only"}
+	wantOpenAISel := []string{"auto-openai", selfAITag, jpSubTag, manualOnlyTag}
 	if !reflect.DeepEqual(openaiSel, wantOpenAISel) {
 		t.Fatalf("openai selector = %v, want %v", openaiSel, wantOpenAISel)
 	}
 	autoOpenAI := stringSlice(t, byTag["auto-openai"], "outbounds")
-	if !reflect.DeepEqual(autoOpenAI, []string{"self-ai-sse"}) {
-		t.Fatalf("auto-openai = %v, want [self-ai-sse]", autoOpenAI)
+	if !reflect.DeepEqual(autoOpenAI, []string{selfAITag}) {
+		t.Fatalf("auto-openai = %v, want [%s]", autoOpenAI, selfAITag)
 	}
 	if byTag["auto-openai"]["tolerance_ratio"] != float64(1) {
 		t.Fatalf("auto-openai tolerance_ratio = %v, want 1", byTag["auto-openai"]["tolerance_ratio"])
@@ -343,7 +368,7 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 	if !reflect.DeepEqual(autoClaude, []string{jpSubTag}) {
 		t.Fatalf("auto-claude = %v, want [%s]", autoClaude, jpSubTag)
 	}
-	if contains(claudeSel, "self-ai-sse") || contains(claudeSel, hkSubTag) {
+	if contains(claudeSel, selfAITag) || contains(claudeSel, hkSubTag) {
 		t.Fatalf("claude selector unexpectedly includes non-CL nodes: %v", claudeSel)
 	}
 
@@ -354,8 +379,8 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 	if !reflect.DeepEqual(stringSlice(t, byTag["tw"], "outbounds"), []string{"auto-proxy"}) {
 		t.Fatalf("tw selector = %v, want [auto-proxy]", byTag["tw"]["outbounds"])
 	}
-	if !reflect.DeepEqual(stringSlice(t, byTag["sg"], "outbounds"), []string{"auto-proxy", "manual-only"}) {
-		t.Fatalf("sg selector = %v, want [auto-proxy manual-only]", byTag["sg"]["outbounds"])
+	if !reflect.DeepEqual(stringSlice(t, byTag["sg"], "outbounds"), []string{"auto-proxy", manualOnlyTag}) {
+		t.Fatalf("sg selector = %v, want [auto-proxy %s]", byTag["sg"]["outbounds"], manualOnlyTag)
 	}
 	if byTag["sg"]["default"] != "auto-proxy" {
 		t.Fatalf("sg default = %v, want auto-proxy", byTag["sg"]["default"])
@@ -386,14 +411,20 @@ func TestBuildGroupsBalancersPassthroughAndDetours(t *testing.T) {
 		t.Fatalf("auto-youtube params unexpected: %v", byTag["auto-youtube"])
 	}
 
-	// Verify self-singbox tag was preserved verbatim.
-	if byTag["self-ai-sse"]["server"] != "a.example" {
-		t.Fatalf("self-ai-sse missing or modified: %v", byTag["self-ai-sse"])
+	// Verify detour-referenced self tags (direct and via auxiliary detour) stay verbatim while ordinary self tag is decorated.
+	if byTag["self-relay"]["server"] != "relay.example" {
+		t.Fatalf("self-relay missing or modified: %v", byTag["self-relay"])
+	}
+	if byTag["self-aux-target"]["server"] != "aux-target.example" {
+		t.Fatalf("self-aux-target missing or modified: %v", byTag["self-aux-target"])
+	}
+	if byTag[selfAITag]["server"] != "a.example" {
+		t.Fatalf("%s missing or modified: %v", selfAITag, byTag[selfAITag])
 	}
 
 	// Verify Netflix prefers NF over NF⁻.
-	if !reflect.DeepEqual(stringSlice(t, byTag["auto-netflix"], "outbounds"), []string{"self-ai-sse"}) {
-		t.Fatalf("auto-netflix = %v, want [self-ai-sse]", byTag["auto-netflix"]["outbounds"])
+	if !reflect.DeepEqual(stringSlice(t, byTag["auto-netflix"], "outbounds"), []string{selfAITag}) {
+		t.Fatalf("auto-netflix = %v, want [%s]", byTag["auto-netflix"]["outbounds"], selfAITag)
 	}
 
 	// Verify legacy VMess alter_id > 0 sets network: "tcp", while alter_id == 0 is left alone.
@@ -481,7 +512,7 @@ func TestBuildZeroRaceableOmitsAutoProxy(t *testing.T) {
 	st := state.File{
 		Nodes: []state.EvaluatedNode{
 			{
-				Origin:      state.OriginSelfSingBox,
+				Origin:      state.OriginSelf,
 				Kind:        state.KindOutbound,
 				BaseTag:     "manual",
 				RawJSON:     json.RawMessage(`{"type":"trojan","tag":"manual","server":"m.example","server_port":443}`),
@@ -496,17 +527,18 @@ func TestBuildZeroRaceableOmitsAutoProxy(t *testing.T) {
 		t.Fatalf("Build() error = %v", err)
 	}
 	byTag := indexObjects(t, out.Outbounds)
+	manualTag := "manual|🇭🇰HK²"
 	if _, ok := byTag["auto-proxy"]; ok {
 		t.Fatalf("auto-proxy should be omitted when no raceable nodes exist")
 	}
-	if got := stringSlice(t, byTag["proxy"], "outbounds"); !reflect.DeepEqual(got, []string{"manual"}) {
-		t.Fatalf("proxy selector = %v, want [manual]", got)
+	if got := stringSlice(t, byTag["proxy"], "outbounds"); !reflect.DeepEqual(got, []string{manualTag}) {
+		t.Fatalf("proxy selector = %v, want [%s]", got, manualTag)
 	}
-	if byTag["proxy"]["default"] != "manual" {
-		t.Fatalf("proxy default = %v, want manual", byTag["proxy"]["default"])
+	if byTag["proxy"]["default"] != manualTag {
+		t.Fatalf("proxy default = %v, want %s", byTag["proxy"]["default"], manualTag)
 	}
-	if got := stringSlice(t, byTag["hk"], "outbounds"); !reflect.DeepEqual(got, []string{"manual"}) {
-		t.Fatalf("hk selector = %v, want [manual]", got)
+	if got := stringSlice(t, byTag["hk"], "outbounds"); !reflect.DeepEqual(got, []string{manualTag}) {
+		t.Fatalf("hk selector = %v, want [%s]", got, manualTag)
 	}
 	if got := stringSlice(t, byTag["tw"], "outbounds"); !reflect.DeepEqual(got, []string{}) {
 		t.Fatalf("tw selector = %v, want []", got)
@@ -542,7 +574,7 @@ func TestBuildErrors(t *testing.T) {
 			name: "unknown-kind",
 			st: state.File{
 				Nodes: []state.EvaluatedNode{{
-					Origin:  state.OriginSelfSingBox,
+					Origin:  state.OriginSelf,
 					Kind:    "bogus",
 					BaseTag: "x",
 					RawJSON: json.RawMessage(`{"type":"direct","tag":"x"}`),

@@ -13,9 +13,8 @@ sing-box-check check \
   --entry-geo-db dbip-country-lite.mmdb \
   --state check-state.json \
   --sing-box-bin sing-box \
-  --clash2sing-box-bin clash2sing-box \
-  --self-clash self-clash.yaml \
-  --self-singbox self-singbox.json
+  --uniconverter-bin uniconverter \
+  --self self.json
 ```
 
 Run `build` to turn the state file into `outbounds.json` for `sing-box`:

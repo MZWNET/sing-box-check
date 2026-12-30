@@ -11,10 +11,9 @@ import (
 )
 
 const (
-	rankCachedSub   = 1
-	rankFreshSub    = 2
-	rankSelfClash   = 3
-	rankSelfSingBox = 4
+	rankCachedSub = 1
+	rankFreshSub  = 2
+	rankSelf      = 3
 )
 
 type rankedCandidate struct {
@@ -22,7 +21,7 @@ type rankedCandidate struct {
 	rank      int
 }
 
-func dedupeAndPrune(items []rankedCandidate, rawDetours []json.RawMessage) ([]Candidate, []json.RawMessage, error) {
+func dedupeAndPrune(items []rankedCandidate, rawDetours []json.RawMessage, reservedAuxTags map[string]bool) ([]Candidate, []json.RawMessage, error) {
 	winners := make([]rankedCandidate, 0, len(items))
 	indexByFP := make(map[string]int, len(items))
 
@@ -55,10 +54,13 @@ func dedupeAndPrune(items []rankedCandidate, rawDetours []json.RawMessage) ([]Ca
 		}
 	}
 
-	usedTags := make(map[string]bool, len(winners))
+	usedTags := make(map[string]bool, len(winners)+len(reservedAuxTags))
+	for tag := range reservedAuxTags {
+		usedTags[tag] = true
+	}
 	assigned := make([]bool, len(winners))
 	assignPass := func(detourOnly bool) error {
-		for targetRank := rankSelfSingBox; targetRank >= rankCachedSub; targetRank-- {
+		for targetRank := rankSelf; targetRank >= rankCachedSub; targetRank-- {
 			for i := range winners {
 				if assigned[i] || winners[i].rank != targetRank {
 					continue

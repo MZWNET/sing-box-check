@@ -12,10 +12,8 @@ import (
 const (
 	// OriginSubscription identifies a node loaded from a remote subscription URL.
 	OriginSubscription = "subscription"
-	// OriginSelfClash identifies a node loaded from a local Clash YAML file.
-	OriginSelfClash = "self-clash"
-	// OriginSelfSingBox identifies a node loaded from a local sing-box JSON fragment.
-	OriginSelfSingBox = "self-singbox"
+	// OriginSelf identifies a node loaded from a local self-hosted config file.
+	OriginSelf = "self"
 
 	// KindOutbound identifies a sing-box outbound entry.
 	KindOutbound = "outbound"
@@ -78,6 +76,12 @@ func Load(path string) (File, error) {
 	var f File
 	if err := json.Unmarshal(data, &f); err != nil {
 		return File{}, fmt.Errorf("parse state %s: %w", path, err)
+	}
+	for i := range f.Nodes {
+		switch f.Nodes[i].Origin {
+		case "self-clash", "self-singbox":
+			f.Nodes[i].Origin = OriginSelf
+		}
 	}
 	return f, nil
 }

@@ -21,14 +21,12 @@ func TestFlagParsing(t *testing.T) {
 	checkOpts, err := parseCheckFlags([]string{
 		"-c", "check.yaml",
 		"--subs-config", "subs.yaml",
-		"--self-clash", "a.yaml",
-		"--self-clash", "b.yaml",
-		"--self-singbox", "s1.json",
-		"--self-singbox", "s2.json",
+		"--self", "a.yaml",
+		"--self", "s1.json",
 		"--state", "state.json",
 		"--entry-geo-db", "geo.mmdb",
 		"--sing-box-bin", "/bin/sb",
-		"--clash2sing-box-bin", "/bin/c2sb",
+		"--uniconverter-bin", "/bin/uc",
 	}, &stderr)
 	if err != nil {
 		t.Fatalf("parseCheckFlags returned error: %v", err)
@@ -36,13 +34,10 @@ func TestFlagParsing(t *testing.T) {
 	if checkOpts.configPath != "check.yaml" || checkOpts.subsConfigPath != "subs.yaml" || checkOpts.statePath != "state.json" {
 		t.Fatalf("unexpected required check flags: %+v", checkOpts)
 	}
-	if !reflect.DeepEqual([]string(checkOpts.selfClashPaths), []string{"a.yaml", "b.yaml"}) {
-		t.Fatalf("selfClashPaths = %v, want [a.yaml b.yaml]", checkOpts.selfClashPaths)
+	if !reflect.DeepEqual([]string(checkOpts.selfPaths), []string{"a.yaml", "s1.json"}) {
+		t.Fatalf("selfPaths = %v, want [a.yaml s1.json]", checkOpts.selfPaths)
 	}
-	if !reflect.DeepEqual([]string(checkOpts.selfSingBoxPaths), []string{"s1.json", "s2.json"}) {
-		t.Fatalf("selfSingBoxPaths = %v, want [s1.json s2.json]", checkOpts.selfSingBoxPaths)
-	}
-	if checkOpts.entryGeoDB != "geo.mmdb" || checkOpts.singBoxBin != "/bin/sb" || checkOpts.clash2SingBoxBin != "/bin/c2sb" || checkOpts.progressMode != ui.ModeAuto {
+	if checkOpts.entryGeoDB != "geo.mmdb" || checkOpts.singBoxBin != "/bin/sb" || checkOpts.uniConverterBin != "/bin/uc" || checkOpts.progressMode != ui.ModeAuto {
 		t.Fatalf("unexpected optional check flags: %+v", checkOpts)
 	}
 
@@ -160,7 +155,7 @@ func TestRunBuildEndToEnd(t *testing.T) {
 				SSE:           true,
 			},
 			{
-				Origin:        state.OriginSelfSingBox,
+				Origin:        state.OriginSelf,
 				Kind:          state.KindOutbound,
 				BaseTag:       "my-naive",
 				RawJSON:       json.RawMessage(`{"type":"naive","tag":"my-naive","server":"naive.example","server_port":443}`),
