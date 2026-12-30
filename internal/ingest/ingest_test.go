@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,13 +21,137 @@ import (
 	"github.com/mzwing/sing-box-check/internal/state"
 )
 
-func writeFakeUniConverter(t *testing.T, script string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "fake-uniconverter")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
-		t.Fatalf("write fake uniconverter: %v", err)
+const fakeUniConverterBase = "fake-uniconverter"
+
+type fakeUniConverterSpec struct {
+	ArgsLogPath       string `json:"args_log_path,omitempty"`
+	AlwaysFail        bool   `json:"always_fail,omitempty"`
+	FailOnStdinSubstr string `json:"fail_on_stdin_substr,omitempty"`
+	FailStderr        string `json:"fail_stderr,omitempty"`
+	Stdout            string `json:"stdout,omitempty"`
+	GeoOutput         string `json:"geo_output,omitempty"`
+}
+
+// Re-execute the compiled test binary so fake uniconverter runs on Windows without /bin/sh
+func TestMain(m *testing.M) {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == fakeUniConverterBase {
+		os.Exit(runFakeUniConverter(os.Args[0]+".json", os.Args[1:]))
 	}
-	return path
+	os.Exit(m.Run())
+}
+
+func writeFakeUniConverter(t *testing.T, spec fakeUniConverterSpec) string {
+	t.Helper()
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	name := fakeUniConverterBase
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), name)
+	if err := os.Link(selfExe, binPath); err != nil {
+		src, openErr := os.Open(selfExe)
+		if openErr != nil {
+			t.Fatalf("open test executable: %v", openErr)
+		}
+		defer func() { _ = src.Close() }()
+		dst, createErr := os.OpenFile(binPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+		if createErr != nil {
+			t.Fatalf("create fake uniconverter: %v", createErr)
+		}
+		_, copyErr := io.Copy(dst, src)
+		closeErr := dst.Close()
+		if copyErr != nil {
+			t.Fatalf("copy fake uniconverter: %v", copyErr)
+		}
+		if closeErr != nil {
+			t.Fatalf("close fake uniconverter: %v", closeErr)
+		}
+	}
+	data, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal fake uniconverter spec: %v", err)
+	}
+	if err := os.WriteFile(binPath+".json", data, 0o600); err != nil {
+		t.Fatalf("write fake uniconverter spec: %v", err)
+	}
+	return binPath
+}
+
+func runFakeUniConverter(specPath string, args []string) int {
+	rawSpec, err := os.ReadFile(specPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: read spec: %v\n", err)
+		return 2
+	}
+	var spec fakeUniConverterSpec
+	if err := json.Unmarshal(rawSpec, &spec); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: decode spec: %v\n", err)
+		return 2
+	}
+	if spec.ArgsLogPath != "" {
+		f, err := os.OpenFile(spec.ArgsLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: open args log: %v\n", err)
+			return 2
+		}
+		_, writeErr := io.WriteString(f, strings.Join(args, " ")+"\n")
+		closeErr := f.Close()
+		if writeErr != nil || closeErr != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: write args log: %v\n", errors.Join(writeErr, closeErr))
+			return 2
+		}
+	}
+	if spec.AlwaysFail {
+		if spec.FailStderr != "" {
+			_, _ = fmt.Fprintln(os.Stderr, spec.FailStderr)
+		}
+		return 1
+	}
+	var (
+		outPath string
+		prev    string
+		hasGeo  bool
+	)
+	for _, arg := range args {
+		if prev == "-o" {
+			outPath = arg
+		}
+		if strings.HasPrefix(arg, "--entry-geo-db=") {
+			hasGeo = true
+		}
+		prev = arg
+	}
+	if hasGeo && spec.GeoOutput != "" {
+		if outPath == "" {
+			_, _ = fmt.Fprintln(os.Stderr, "fake uniconverter: missing -o output path")
+			return 2
+		}
+		if err := os.WriteFile(outPath, []byte(spec.GeoOutput+"\n"), 0o600); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: write output: %v\n", err)
+			return 2
+		}
+		return 0
+	}
+	payload, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fake uniconverter: read stdin: %v\n", err)
+		return 2
+	}
+	if spec.FailOnStdinSubstr != "" && strings.Contains(string(payload), spec.FailOnStdinSubstr) {
+		if spec.FailStderr != "" {
+			_, _ = fmt.Fprintln(os.Stderr, spec.FailStderr)
+		}
+		return 1
+	}
+	if spec.Stdout != "" {
+		_, _ = fmt.Fprintln(os.Stdout, spec.Stdout)
+		return 0
+	}
+	_, _ = os.Stdout.Write(payload)
+	return 0
 }
 
 func TestStripBOMAndExplicitEmptyPayload(t *testing.T) {
@@ -55,19 +182,12 @@ func TestStripBOMAndExplicitEmptyPayload(t *testing.T) {
 
 func TestConvertPayloadToHiddifyInvokesUniConverter(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	bin := writeFakeUniConverter(t, `
-printf '%s\n' "$*" > "`+argsLog+`"
-payload="$(cat)"
-case "$payload" in
-  *"<html>"*)
-    echo "could not detect input format" >&2
-    exit 1
-    ;;
-  *)
-    printf '%s\n' '{"outbounds":[{"type":"shadowsocks","tag":"n1","server":"198.51.100.1","server_port":443}]}'
-    ;;
-esac
-`)
+	bin := writeFakeUniConverter(t, fakeUniConverterSpec{
+		ArgsLogPath:       argsLog,
+		FailOnStdinSubstr: "<html>",
+		FailStderr:        "could not detect input format",
+		Stdout:            `{"outbounds":[{"type":"shadowsocks","tag":"n1","server":"198.51.100.1","server_port":443}]}`,
+	})
 
 	got, err := convertPayloadToHiddify(context.Background(), bin, []byte("\xef\xbb\xbfproxies:\n  - name: n1\n"), maxSubBytes)
 	if err != nil {
@@ -222,7 +342,7 @@ func TestCachedDetourDisambiguationAndMissingBinary(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	passBin := writeFakeUniConverter(t, `cat`)
+	passBin := writeFakeUniConverter(t, fakeUniConverterSpec{})
 	res, err := Run(context.Background(), Options{
 		SubURLs:         []string{srv.URL + "/sub"},
 		PreviousState:   prev,
@@ -276,22 +396,10 @@ func TestRunBatchEntryGeoAndSelfPriority(t *testing.T) {
 		t.Fatalf("write self.json: %v", err)
 	}
 	callsLog := filepath.Join(dir, "calls.log")
-	bin := writeFakeUniConverter(t, `
-printf '%s\n' "$*" >> "`+callsLog+`"
-out=""
-prev=""
-geo=0
-for arg in "$@"; do
-  if [ "$prev" = "-o" ]; then out="$arg"; fi
-  case "$arg" in --entry-geo-db=*) geo=1 ;; esac
-  prev="$arg"
-done
-if [ "$geo" -eq 1 ]; then
-  printf '%s\n' '{"outbounds":[{"type":"naive","tag":"shared-node|IN-JP","server":"198.51.100.50","server_port":443}]}' > "$out"
-else
-  cat
-fi
-`)
+	bin := writeFakeUniConverter(t, fakeUniConverterSpec{
+		ArgsLogPath: callsLog,
+		GeoOutput:   `{"outbounds":[{"type":"naive","tag":"shared-node|IN-JP","server":"198.51.100.50","server_port":443}]}`,
+	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"outbounds":[{"type":"naive","tag":"sub-alias","server":"198.51.100.50","server_port":443}]}`))
@@ -414,13 +522,10 @@ func TestFetchSubscriptionRetriesAndUARotation(t *testing.T) {
 		t.Fatalf("github raw URL should try browser UA first, got %q", ghUAs[0])
 	}
 
-	bin := writeFakeUniConverter(t, `
-payload="$(cat)"
-case "$payload" in
-  *"<html>"*) exit 1 ;;
-  *) printf '%s\n' '{"outbounds":[]}' ;;
-esac
-`)
+	bin := writeFakeUniConverter(t, fakeUniConverterSpec{
+		FailOnStdinSubstr: "<html>",
+		Stdout:            `{"outbounds":[]}`,
+	})
 	convert := func(ctx context.Context, payload []byte) ([]byte, error) {
 		return convertPayloadToHiddify(ctx, bin, payload, maxSubBytes)
 	}
@@ -522,7 +627,7 @@ esac
 	}))
 	defer deadSrv.Close()
 
-	passBin := writeFakeUniConverter(t, `cat`)
+	passBin := writeFakeUniConverter(t, fakeUniConverterSpec{})
 	selfPath := filepath.Join(t.TempDir(), "self.json")
 	if err := os.WriteFile(selfPath, []byte(`{"outbounds":[{"tag":"azure-naive","type":"naive","server":"198.51.100.10","server_port":443}]}`), 0o600); err != nil {
 		t.Fatalf("write self.json: %v", err)
@@ -613,7 +718,7 @@ func TestRunConcurrentFetchDeterministicOrderAndProgress(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	passBin := writeFakeUniConverter(t, `cat`)
+	passBin := writeFakeUniConverter(t, fakeUniConverterSpec{})
 	var (
 		mu     sync.Mutex
 		events []ProgressEvent
@@ -765,7 +870,10 @@ func TestRunSelfConversionFailureIsFatal(t *testing.T) {
 	if err := os.WriteFile(selfPath, []byte("not-a-valid-config"), 0o600); err != nil {
 		t.Fatalf("write broken.yaml: %v", err)
 	}
-	failBin := writeFakeUniConverter(t, `echo "bad input" >&2; exit 1`)
+	failBin := writeFakeUniConverter(t, fakeUniConverterSpec{
+		AlwaysFail: true,
+		FailStderr: "bad input",
+	})
 	if _, err := Run(context.Background(), Options{
 		SelfPaths:       []string{selfPath},
 		UniConverterBin: failBin,
